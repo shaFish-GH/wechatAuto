@@ -3325,7 +3325,6 @@ class App(tk.Tk):
                         threading.Thread(target=self._warm_voice_route, args=(msg.chat,), daemon=True).start()
                     self._lock_self_window(True)
                     try:
-                        audio_for_retry = None
                         send_started = time.time()
                         if has_minimax and "晓晓" not in source and cached is None:
                             folder = BASE_DIR / "voice_cache"
@@ -3334,31 +3333,29 @@ class App(tk.Tk):
                             global _last_voice_note
                             _last_voice_note = "MiniMax"
                             made = stream_minimax_voice(spoken, voice, lambda: _activate_chat(msg.chat), out)
-                            audio_for_retry = out
                         else:
                             audio = synthesize_reply(result.reply, voice)
                             made = time.perf_counter()
-                            audio_for_retry = audio
                             send_voice_bar(
                                 wx, chat, msg.chat, audio,
                                 min_hold=voice.get("min_hold_seconds"),
                             )
                         if self._local_db_ctx is not None and not self._confirm_voice(msg.chat, send_started):
-                            # 第一次没有真正生成语音条，重新切焦点再发一次。
-                            _last_voice_note = "重试"
-                            retry_started = time.time()
-                            send_voice_bar(
-                                wx, chat, msg.chat, audio_for_retry,
-                                min_hold=voice.get("min_hold_seconds"),
-                            )
-                            if not self._confirm_voice(msg.chat, retry_started):
-                                raise RuntimeError("语音发送后在微信本地库没有出现自己的语音条")
+                            # 本地库可能比界面晚落盘。只再等一次，绝不自动补发，
+                            # 否则第一条其实已经发出时会出现两个语音条。
+                            if not self._confirm_voice(msg.chat, send_started):
+                                raise RuntimeError(
+                                    "语音发送后本地库仍未出现自己的语音条；"
+                                    "为避免重复发送，没有自动重发，请检查微信里是否已有语音条"
+                                )
                     finally:
                         self._lock_self_window(False)
                 recorded = time.perf_counter()
                 notes.append(f"已发语音（{_last_voice_note}，生成 {made - seen_voice:.1f} 秒，录音 {recorded - made:.1f} 秒）")
             except Exception as exc:
                 detail = str(exc).strip() or f"{type(exc).__name__} {getattr(exc, 'args', '')}"
+                if mode == "仅发语音" and "未自动重发" in detail:
+                    raise RuntimeError(detail) from exc
                 if mode == "仅发语音":
                     raise RuntimeError(f"语音没有发出：{detail}") from exc
                 else:

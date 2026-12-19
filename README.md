@@ -37,11 +37,14 @@ python -m pip install -r requirements-dev.txt
 
 2. 启动：
 
+   - 推荐双击 `启动.bat`：有打包好的 EXE 时优先启动 EXE；
+   - 或者用已安装依赖的虚拟环境运行：
+
    ```powershell
    python WeChatAuto4.py
    ```
 
-   或双击 `启动.bat`。
+   注意：源码方式必须使用装好 `requirements.txt` 的 Python 环境；系统 Python 如果没装 `sqlcipher3`，会报“缺少 sqlcipher3 依赖”。
 
 3. 在界面中：
    - 「账号与数据源」连接微信数据库；

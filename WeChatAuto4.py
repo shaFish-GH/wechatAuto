@@ -1913,6 +1913,8 @@ class App(tk.Tk):
         self._local_poller = None
         self._local_db_ctx = None
         self._monitor_run_id = 0
+        self._monitor_groups = []
+        self._updating_group_list = False
         self.lbl_data = None
         self._build()
         self.update_idletasks()
@@ -2061,11 +2063,11 @@ class App(tk.Tk):
         head.pack(fill="x", padx=10)
         self.lbl_group_count = tk.Label(head, text="已选群聊（0）", bg=C["card"], fg=C["text"], font=("Microsoft YaHei UI", 9))
         self.lbl_group_count.pack(side="left")
-        tk.Button(head, text="清空已选", command=self.clear_groups, relief="flat", bg=C["card"], fg=C["on"]).pack(side="right")
-        self.group_list = tk.Listbox(box, height=6, exportselection=False, font=("Microsoft YaHei UI", 10))
+        tk.Button(head, text="清空选中", command=self.clear_groups, relief="flat", bg=C["card"], fg=C["on"]).pack(side="right")
+        self.group_list = tk.Listbox(box, height=6, selectmode="extended", exportselection=False, font=("Microsoft YaHei UI", 10))
         self.group_list.pack(fill="x", padx=10, pady=4)
         self.group_list.bind("<<ListboxSelect>>", self._on_group_select)
-        tk.Label(box, text="点群名，编辑这一群的规则。", bg=C["card"], fg=C["muted"], font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=10, pady=(0, 8))
+        tk.Label(box, text="点群名编辑规则；高亮的群才是本次监听对象，可 Ctrl/Shift 多选。", bg=C["card"], fg=C["muted"], font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=10, pady=(0, 8))
 
         box = self._card(parent, "目标用户管理")
         row = tk.Frame(box, bg=C["card"])
@@ -2188,15 +2190,42 @@ class App(tk.Tk):
         self.write_log("日志已清空")
 
     def _refresh_groups(self):
-        self.group_list.delete(0, "end")
-        for name in self.cfg["groups"]:
-            self.group_list.insert("end", name)
-        self.lbl_group_count.config(text=f"已选群聊（{len(self.cfg['groups'])}）")
-        active = self.cfg.get("active_group") or ""
-        if active in self.cfg["groups"]:
-            index = list(self.cfg["groups"]).index(active)
+        self._updating_group_list = True
+        try:
+            self.group_list.delete(0, "end")
+            for name in self.cfg["groups"]:
+                self.group_list.insert("end", name)
+            self.lbl_group_count.config(text=f"监听群共 {len(self.cfg['groups'])} 个")
+            active = self.cfg.get("active_group") or ""
+            if active in self.cfg["groups"]:
+                index = list(self.cfg["groups"]).index(active)
+                self.group_list.selection_clear(0, "end")
+                self.group_list.selection_set(index)
+        finally:
+            self._updating_group_list = False
+
+    def _selected_group_names(self):
+        names = []
+        try:
+            indexes = self.group_list.curselection()
+        except Exception:
+            return names
+        for index in indexes:
+            name = self.group_list.get(index)
+            if name in self.cfg["groups"] and name not in names:
+                names.append(name)
+        return names
+
+    def _restore_group_selection(self, names):
+        self._updating_group_list = True
+        try:
             self.group_list.selection_clear(0, "end")
-            self.group_list.selection_set(index)
+            order = list(self.cfg["groups"])
+            for name in names:
+                if name in order:
+                    self.group_list.selection_set(order.index(name))
+        finally:
+            self._updating_group_list = False
 
     def _refresh_account(self):
         acc = self.cfg["account"]
@@ -2337,27 +2366,37 @@ class App(tk.Tk):
         self.write_log(f"已切换到{self.slot_name()}。群、规则、名单、发送和语音已换成这一套。")
 
     def _on_group_select(self, _event):
-        sel = self.group_list.curselection()
-        if not sel:
+        if self._updating_group_list:
+            return
+        names = self._selected_group_names()
+        if not names:
             return
         self.pull_ui()
-        self.cfg["active_group"] = self.group_list.get(sel[0])
+        self.cfg["active_group"] = names[0]
         self.push_ui()
+        self._restore_group_selection(names)
 
     def clear_groups(self):
         self.pull_ui()
+        selected = self._selected_group_names()
+        if not selected:
+            self.write_log("请先在「监听的群」里选中要清空的群")
+            return
         active = self.cfg.get("active_group") or ""
-        if active and active in self.cfg["groups"]:
-            # 清空群列表时把当前群的规则保留为默认模板，界面上的规则不会跳回默认值。
+        if active in selected:
+            # 被清空的当前群保留为规则模板，重新添加同名群会恢复规则。
             self.cfg["draft"] = copy.deepcopy(self.cfg["groups"][active])
         archive = self.cfg.setdefault("group_archive", {})
-        for name, profile in (self.cfg.get("groups") or {}).items():
-            archive[name] = copy.deepcopy(profile)
-        count = len(self.cfg.get("groups") or {})
-        self.cfg["groups"] = {}
-        self.cfg["active_group"] = ""
+        for name in selected:
+            archive[name] = copy.deepcopy(self.cfg["groups"].get(name))
+            self.cfg["groups"].pop(name, None)
+        if active in selected:
+            remaining = list(self.cfg["groups"].keys())
+            self.cfg["active_group"] = remaining[0] if remaining else ""
         self.push_ui()
-        self.write_log(f"已清空监听群（{count} 个群的回复规则已保留，重新添加同名群会恢复）")
+        self.write_log(
+            f"已清空选中的监听群（{len(selected)} 个；回复规则已保留，重新添加同名群会恢复）"
+        )
 
     def save_config(self):
         self.pull_ui()
@@ -2375,7 +2414,15 @@ class App(tk.Tk):
 
     def snapshot(self):
         with self.lock:
-            return copy.deepcopy(self.cfg)
+            cfg = copy.deepcopy(self.cfg)
+        if self.monitoring:
+            names = list(getattr(self, "_monitor_groups", None) or [])
+            if names:
+                groups = cfg.get("groups") or {}
+                cfg["groups"] = {name: groups[name] for name in names if name in groups}
+                if cfg.get("active_group") not in cfg["groups"]:
+                    cfg["active_group"] = names[0] if names else ""
+        return cfg
 
     def connect_wechat(self):
         self.pull_ui()
@@ -2540,6 +2587,11 @@ class App(tk.Tk):
         if not self.cfg["groups"]:
             self.write_log("还没有选择群聊或私聊")
             return
+        selected_groups = self._selected_group_names()
+        if not selected_groups:
+            self.write_log("请先在「监听的群」里选中要监听的群")
+            return
+        self._monitor_groups = selected_groups
         self.monitoring = True
         self._monitor_run_id = int(getattr(self, "_monitor_run_id", 0)) + 1
         self._seen_ids = set()
@@ -2554,7 +2606,7 @@ class App(tk.Tk):
         self.lbl_run.config(text="监控中")
         use_local = self._use_local_db()
         hint = "本机数据库增量读取" if use_local else "独立聊天窗口读取"
-        self.write_log("开始监控：" + "、".join(self.cfg["groups"]) + f"（{self.slot_name()}，{hint}）")
+        self.write_log("开始监控：" + "、".join(selected_groups) + f"（{self.slot_name()}，{hint}）")
         self._set_data_status("数据库：启动中" if use_local else "数据库：窗口监听")
         limit = str(self.cfg["send"].get("grab_limit") or "不限")
         self.write_log(f"抢单次数：{limit}")
@@ -2572,6 +2624,7 @@ class App(tk.Tk):
 
     def stop_monitor(self):
         self.monitoring = False
+        self._monitor_groups = []
         self.lbl_run.config(text="已停止" if self.connected else "未连接")
         if self.lbl_data is not None and any(
             word in str(self.lbl_data.cget("text")) for word in ("监听", "启动")

@@ -3008,6 +3008,45 @@ class App(tk.Tk):
             self._lock_self_window(False)
         return opened
 
+    def _popup_chat_window(self, chat_obj):
+        """把已有的独立聊天窗口恢复显示并拉到最前面。"""
+        if chat_obj is None:
+            return
+        try:
+            if getattr(chat_obj, "is_minimized", False):
+                chat_obj.restore()
+        except Exception:
+            pass
+        for method in ("show", "activate"):
+            try:
+                fn = getattr(chat_obj, method, None)
+                if fn:
+                    fn()
+            except Exception:
+                pass
+
+    def _search_separate_chat(self, wx, name):
+        """用微信搜索找到群聊，并返回它的独立聊天窗口。"""
+        if not getattr(wx, "chat_with_room", None):
+            return None
+        try:
+            found = wx.chat_with_room(name)
+        except Exception:
+            return None
+        if found is None:
+            return None
+        if type(found).__name__ == "SeparateChat":
+            return found
+        # 搜索结果可能是主窗口 Chat；调用 separate() 把它打开成独立窗口，
+        # 这样不需要该群已经出现在左侧会话列表里。
+        separate = getattr(found, "separate", None)
+        if separate:
+            try:
+                return separate()
+            except Exception:
+                return None
+        return None
+
     def _open_separate_windows(self, wx, names, hwnds):
         opened = []
         for name in names:
@@ -3020,18 +3059,20 @@ class App(tk.Tk):
                             already = wx.get_separate_chat(name)
                         except Exception:
                             already = None
-                    if already is None:
-                        # 群可能被折叠/隐藏，不在主列表里；先用搜索打开一次，再找独立窗口。
-                        if getattr(wx, "chat_with_room", None):
-                            try:
-                                wx.chat_with_room(name)
-                                time.sleep(0.3)
-                            except Exception:
-                                pass
-                        open_group_window(name, wx)
-                        time.sleep(0.25)
+                    if already is not None:
+                        # 已有独立窗口：不重新打开，直接弹出并置前。
+                        self._popup_chat_window(already)
+                    else:
+                        separate = self._search_separate_chat(wx, name)
+                        if separate is not None:
+                            self._popup_chat_window(separate)
+                        else:
+                            # 搜索也没有得到独立窗口时，才回退到左侧会话列表。
+                            open_group_window(name, wx)
+                            time.sleep(0.25)
                     opened.extend(wx.add_chat_listen(name) or [])
                     for item in opened:
+                        self._popup_chat_window(item)
                         prepare_fast_send(item)
                     self._open_errors.pop(name, None)
                     last = None

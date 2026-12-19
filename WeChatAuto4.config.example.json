@@ -1,0 +1,73 @@
+{
+  "slot": "main",
+  "account": {
+    "name": "",
+    "nick": "",
+    "wxid": "",
+    "alias": ""
+  },
+  "local_db": {
+    "enabled": true,
+    "db_dir": "C:\\xwechat_files\\wxid_xxx\\db_storage",
+    "data_root": "C:\\xwechat_files",
+    "remembered": {},
+    "poll_ms": 50,
+    "export_scope": "all",
+    "max_messages": 0,
+    "include_media": true
+  },
+  "send": {
+    "delay": 0,
+    "grab_limit": "1",
+    "char_limit": "不限",
+    "mode": "正常打开窗口",
+    "quote": false,
+    "quote_keywords": "",
+    "quote_down": 10,
+    "quote_left": -10
+  },
+  "voice": {
+    "enabled": true,
+    "mode": "仅发语音",
+    "source": "MiniMax",
+    "api_key": "YOUR_MINIMAX_API_KEY",
+    "voice_id": "YOUR_CLONED_VOICE_ID",
+    "model": "speech-2.8-turbo（速度优先）",
+    "speed": 2.0,
+    "volume": 1.0,
+    "pitch": 0,
+    "emotion": "自动",
+    "lang": "中文（普通话）",
+    "jitter": false,
+    "jitter_range": 0.06,
+    "early_record": true,
+    "min_hold_seconds": 1.5
+  },
+  "advanced": {
+    "handle_self": false,
+    "half_width": false,
+    "mouse_edit": false,
+    "float_window": false,
+    "hour12": false,
+    "at_reply": false,
+    "lock_input": false,
+    "listen_mode": "双保险（推荐）",
+    "segment": false,
+    "recognize": "只识别文字（默认）",
+    "image_fixed": false,
+    "image_fixed_text": "收到",
+    "ocr_engine": "本地离线（免费不限量）",
+    "poll_ms": 300,
+    "beep": false
+  },
+  "lists": {
+    "white": [],
+    "black": [],
+    "delete": []
+  },
+  "groups": {},
+  "group_archive": {},
+  "active_group": "",
+  "schedules": [],
+  "grabbed": 0
+}

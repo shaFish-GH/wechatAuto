@@ -1,0 +1,32 @@
+# 运行产物
+build/
+build_*/
+dist/
+dist_*/
+*.exe
+*.pyd
+*.pyc
+__pycache__/
+*.log
+*.png
+*.bak
+*.tmp
+
+# 本地运行环境
+.venv/
+venv/
+
+# 真实配置与隐私数据（示例配置除外）
+WeChatAuto4.config.json
+*.config.json
+!WeChatAuto4.config.example.json
+wechat_data/
+voice_cache/
+*.dpapi
+*.keys.json
+
+# 临时测试脚本和备份
+test_two_slots*
+run_two_slots*
+*_backup.json
+app_current*.png

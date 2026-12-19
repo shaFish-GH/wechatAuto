@@ -1,0 +1,22 @@
+# Python 3.12（当前开发和打包环境）
+# pywxauto 若无法从 PyPI 安装，请参考 README 从其仓库安装。
+pywxauto==1.1.1
+pywin32==312
+uiautomation==2.0.29
+sounddevice==0.5.6
+numpy==2.5.5
+pillow==13.0.0
+psutil==7.2.2
+pycaw==20260927
+comtypes==1.5.0
+sqlcipher3==0.6.5
+zstandard==0.25.0
+requests==2.34.2
+rapidocr==3.10.0
+opencv-python-headless==5.1.0.95
+onnxruntime==1.32.0
+Pymem==1.14.0
+xmltodict==1.0.4
+pyee==16.1.0
+# 晓晓（免费）音色可选依赖
+edge-tts

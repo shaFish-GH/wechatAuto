@@ -125,9 +125,6 @@ def default_config():
             "db_dir": "",
             "data_root": "",
             "remembered": {},
-            "export_scope": "all",
-            "max_messages": 0,
-            "include_media": True,
             "poll_ms": 100,
         },
         "send": {
@@ -1912,12 +1909,10 @@ class App(tk.Tk):
         self._cable_installing = False
         self.connected = False
         self.float_win = None
-        self._refreshing = False
         self._chat_map = {}
         self._local_poller = None
         self._local_db_ctx = None
         self._monitor_run_id = 0
-        self.btn_refresh = None
         self.lbl_data = None
         self._build()
         self.update_idletasks()
@@ -2037,8 +2032,6 @@ class App(tk.Tk):
             ("发送测试", self.open_test),
         ):
             self._hbtn(actions, text, cmd, C["header_btn"]).pack(side="right", padx=3)
-        self.btn_refresh = self._hbtn(actions, "刷新微信数据", self.refresh_wechat_data, C["ai_btn"])
-        self.btn_refresh.pack(side="right", padx=3)
 
     def _hbtn(self, parent, text, cmd, bg):
         return tk.Button(parent, text=text, command=cmd, bg=bg, fg="white", relief="flat", padx=10, pady=4, font=("Microsoft YaHei UI", 9), cursor="hand2")
@@ -2294,96 +2287,14 @@ class App(tk.Tk):
         if self.monitoring:
             self.write_log("正在监控，请先停止监控再重新连接微信数据库")
             return
-        if self._refreshing:
-            self.write_log("正在刷新微信数据，请稍候再重新连接微信数据库")
-            return
         WeChatDBDialog(self)
 
     def _set_data_status(self, text):
         if self.lbl_data is not None:
             self.lbl_data.config(text=text)
 
-    def refresh_wechat_data(self):
-        if self.monitoring:
-            self.write_log("正在监控，请先停止监控再刷新微信数据")
-            return
-        if self._refreshing:
-            self.write_log("微信数据正在刷新，请稍候")
-            return
-        self._refreshing = True
-        if self.btn_refresh is not None:
-            self.btn_refresh.config(state="disabled")
-        self._set_data_status("数据库：刷新中…")
-        cfg = self.snapshot()
-        self.write_log("开始刷新微信数据：找目录 → 取密钥 → 解密 → 导出 friends/messages")
-        threading.Thread(target=self._refresh_worker, args=(cfg,), daemon=True).start()
 
-    def _refresh_worker(self, cfg):
-        try:
-            mod = local_db_module()
-            local = cfg.get("local_db") or {}
-            try:
-                max_messages = max(0, int(float(local.get("max_messages") or 0)))
-            except (TypeError, ValueError):
-                max_messages = 0
-            summary = mod.refresh_wechat_data(
-                data_dir=BASE_DIR / "wechat_data",
-                db_dir=str(local.get("db_dir") or ""),
-                data_root=str(local.get("data_root") or ""),
-                wxid=str((cfg.get("account") or {}).get("wxid") or ""),
-                watched=list((cfg.get("groups") or {}).keys()),
-                export_scope=str(local.get("export_scope") or "all"),
-                max_messages=max_messages,
-                include_media=bool(local.get("include_media", True)),
-                log=lambda text: self.events.put(("log", text)),
-            )
-        except Exception as exc:
-            self.events.put(("refresh_done", {"ok": False, "error": str(exc)}))
-            return
-        ctx = None
-        try:
-            ctx = mod.LocalDBConnection.connect(
-                Path(str(summary.get("db_dir") or "")),
-                BASE_DIR / "wechat_data" / "all_keys.json",
-                data_root=str(summary.get("data_root") or ""),
-                self_wxid=str(summary.get("self_wxid") or ""),
-                log=lambda _text: None,
-                allow_scan=False,
-            )
-        except Exception as exc:
-            self.events.put(("log", f"[本地库] 刷新完成，但建立数据库连接失败：{exc}"))
-        self.events.put(("refresh_done", {"ok": True, "summary": summary, "ctx": ctx}))
 
-    def _on_refresh_done(self, payload):
-        self._refreshing = False
-        if self.btn_refresh is not None:
-            self.btn_refresh.config(state="normal")
-        if not payload.get("ok"):
-            error = str(payload.get("error") or "未知错误")
-            self._set_data_status("数据库：刷新失败")
-            self.write_log(f"刷新微信数据失败：{error}")
-            self.write_log("若提示权限不足，请右键程序「以管理员身份运行」后再刷新；微信需保持已登录。")
-            return
-        summary = payload.get("summary") or {}
-        label = (
-            f"数据库：已刷新 {datetime.now().strftime('%H:%M:%S')}"
-            f"（好友 {summary.get('friends', 0)} / 消息 {summary.get('messages', 0)}）"
-        )
-        ctx = payload.get("ctx")
-        if ctx is not None:
-            self._set_local_db_context(ctx, status=label)
-        else:
-            self._set_data_status(label)
-        self.write_log(
-            f"微信数据已刷新：解密 {len(summary.get('decrypted') or [])} 个库，"
-            f"好友 {summary.get('friends', 0)}，消息 {summary.get('messages', 0)}，"
-            f"用时 {float(summary.get('elapsed') or 0):.1f} 秒"
-        )
-        if ctx is None and self.connected and summary.get("self_wxid"):
-            acc = self.cfg.get("account") or {}
-            if not str(acc.get("wxid") or "").startswith("wxid_"):
-                acc["wxid"] = summary["self_wxid"]
-                self._refresh_account()
 
     def _refresh_badges(self):
         lists = self.cfg["lists"]
@@ -2621,9 +2532,6 @@ class App(tk.Tk):
             self.write_log("未连接微信，不能开始监控")
             return
         if self.monitoring:
-            return
-        if self._refreshing:
-            self.write_log("正在刷新微信数据，请稍候再开始监控")
             return
         self.pull_ui()
         if self._use_local_db() and self._local_db_ctx is None:
@@ -3438,8 +3346,6 @@ class App(tk.Tk):
                     self._elevate_and_relaunch(payload)
                 elif kind == "elevate_open":
                     self._elevate_for_window(payload)
-                elif kind == "refresh_done":
-                    self._on_refresh_done(payload)
                 elif kind == "data_status":
                     self._set_data_status(payload)
         except queue.Empty:
@@ -3850,15 +3756,10 @@ class App(tk.Tk):
         tk.Radiobutton(listen_row, text="仅窗口读取（旧）", variable=listen_var, value="仅窗口读取").pack(side="left", padx=4)
         local = self.cfg.get("local_db") or {}
         poll_var = tk.StringVar(value=str(local.get("poll_ms") or 100))
-        scope_var = tk.BooleanVar(value=str(local.get("export_scope") or "all").lower() == "watched")
-        max_var = tk.StringVar(value=str(local.get("max_messages") or 0))
         form_row(data_src, "数据库轮询(毫秒)", poll_var)
-        form_row(data_src, "导出消息上限", max_var)
-        tk.Checkbutton(data_src, text="只导出已选会话的消息（导出更小）", variable=scope_var).pack(anchor="w", padx=12, pady=2)
         tk.Label(
             data_src,
-            text="账号和数据库目录在「账号与数据源（连接微信数据库）」里选择；连接后开始监控不会重复取密钥。"
-                 "「刷新微信数据」会解密到 wechat_data/decrypted 并导出 export/friends.json、messages.json。",
+            text="账号和数据库目录在「账号与数据源（连接微信数据库）」里选择；连接后开始监控不会重复取密钥。",
             fg="#667", wraplength=700, justify="left",
         ).pack(anchor="w", padx=10, pady=(0, 4))
 
@@ -3895,11 +3796,6 @@ class App(tk.Tk):
                 local_cfg["poll_ms"] = max(20, min(5000, int(float(poll_var.get() or 100))))
             except (TypeError, ValueError):
                 local_cfg["poll_ms"] = 100
-            local_cfg["export_scope"] = "watched" if scope_var.get() else "all"
-            try:
-                local_cfg["max_messages"] = max(0, int(float(max_var.get() or 0)))
-            except (TypeError, ValueError):
-                local_cfg["max_messages"] = 0
             win.destroy()
             self._sync_float()
             self._refresh_start_button()

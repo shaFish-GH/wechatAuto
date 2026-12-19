@@ -3,10 +3,9 @@
 
 这条链路只读本机微信落盘数据，不抓协议、不改微信：
   1. 找到 xwechat_files/<wxid>/db_storage
-  2. 从已登录 Weixin.exe 进程内存里取每个库的 raw key
-  3. 把 contact.db / session.db / message/message_N.db（以及 media）解密到 decrypted/
-  4. 读明文 SQLite 导出 friends.json / messages.json
-  5. 监控时直接以只读 SQLCipher 连接增量读取 Msg_<md5(session)>，不反复解密整库
+  2. 从已登录 Weixin.exe 进程内存里取每个库的 raw key，缓存到 all_keys.json
+  3. 用 SQLCipher 只读打开加密库，读取联系人、会话标题和消息
+  4. 监控只对 message/message_N.db 做增量读取，不生成明文数据库，不导出消息文件
 
 消息表名规则：Msg_<md5(username)>；real_sender_id 对应同一消息库 Name2Id.rowid。
 消息正文在 message_content，长消息可能是 zstd 压缩的 blob。
@@ -765,65 +764,6 @@ def open_encrypted(db_path: Path, key_hex: str):
     return con
 
 
-def decrypt_database(src: Path, key_hex: str, out: Path, log: Optional[Callable[[str], None]] = None) -> None:
-    """把 SQLCipher 4 加密库导出成标准明文 SQLite。"""
-    logger = _make_log(log)
-    _require_sqlcipher()
-    src = Path(src)
-    out = Path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        target = Path(str(out) + suffix)
-        try:
-            if target.exists():
-                target.unlink()
-        except OSError:
-            pass
-    last: Optional[Exception] = None
-    for attempt in range(2):
-        con = None
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            try:
-                Path(str(out) + suffix).unlink(missing_ok=True)
-            except OSError:
-                pass
-        try:
-            con = sqlcipher3.connect(src.as_uri() + "?mode=ro", uri=True)
-            con.execute(f"PRAGMA key = \"x'{key_hex}'\";")
-            con.execute("PRAGMA cipher_compatibility = 4;")
-            con.execute("PRAGMA cipher_page_size = 4096;")
-            con.execute("PRAGMA cipher_hmac_algorithm = HMAC_SHA512;")
-            con.execute("PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512;")
-            con.execute("PRAGMA busy_timeout = 5000;")
-            target = out.as_posix().replace("'", "''")
-            con.execute(f"ATTACH DATABASE '{target}' AS plaintext KEY ''")
-            con.execute("SELECT sqlcipher_export('plaintext')")
-            con.execute("DETACH DATABASE plaintext")
-            con.close()
-            con = None
-            check = sqlite3.connect(str(out))
-            try:
-                result = check.execute("PRAGMA quick_check").fetchone()
-                if result and str(result[0]).lower() != "ok":
-                    raise WeChatDBError(f"明文库校验失败：{result[0]}")
-            finally:
-                check.close()
-            return
-        except Exception as exc:
-            last = exc
-            if con is not None:
-                try:
-                    con.close()
-                except Exception:
-                    pass
-            if attempt == 0:
-                time.sleep(0.3)
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        try:
-            Path(str(out) + suffix).unlink(missing_ok=True)
-        except OSError:
-            pass
-    raise WeChatDBError(f"解密失败 {src.name}：{last}")
 
 
 def decode_message_text(raw: Any, compress: Any, *, is_group: bool = False,
@@ -989,13 +929,6 @@ def display_names(username: str, meta: Dict[str, Dict[str, Any]], titles: Option
     return out
 
 
-def is_exportable_user(username: str) -> bool:
-    u = (username or "").strip()
-    if not u or u in SYSTEM_USERNAMES:
-        return False
-    if u.startswith(("gh_", "fake_")) or "@openim" in u:
-        return False
-    return True
 
 
 def resolve_conversations(names: Sequence[str], meta: Dict[str, Dict[str, Any]],
@@ -1030,346 +963,22 @@ def resolve_conversations(names: Sequence[str], meta: Dict[str, Dict[str, Any]],
 # 导出 JSON
 # ---------------------------------------------------------------------------
 
-def _friend_rows(connections: Dict[str, Any], self_wxid: str) -> List[Dict[str, Any]]:
-    conn = connections.get("contact")
-    if conn is None:
-        return []
-    meta = load_contacts(conn)
-    out: List[Dict[str, Any]] = []
-    seen: Set[str] = set()
-    for username, item in meta.items():
-        if username in seen or username == self_wxid:
-            continue
-        if item.get("deleted"):
-            continue
-        is_group = "@chatroom" in username
-        if is_group:
-            if not is_exportable_user(username):
-                continue
-        else:
-            if item.get("local_type") != 1 or not is_exportable_user(username):
-                continue
-        seen.add(username)
-        out.append({
-            "wxId": username,
-            "wxAlias": item.get("alias") or None,
-            "nickname": item.get("nick") or username,
-            "remarkName": item.get("remark") or None,
-            "phoneNorm": None,
-            "avatarUrl": item.get("big_head_url") or item.get("small_head_url") or None,
-            "friendStatus": "passed",
-            "addChannel": "pc_sync",
-            "isGroup": is_group,
-        })
-    return out
 
 
-def _open_plain(path: Path):
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
 
 
-def _connect_decrypted(dec_root: Path, rel: str):
-    path = dec_root / rel
-    if not path.is_file():
-        return None
-    conn = sqlite3.connect(str(path))
-    return conn
 
 
-def _collect_export_targets(connections: Dict[str, Any], shard_conns: List[Any],
-                            meta: Dict[str, Dict[str, Any]], titles: Dict[str, str],
-                            watched: Sequence[str], watched_only: bool,
-                            self_wxid: str) -> Set[str]:
-    if watched_only:
-        resolved = resolve_conversations(watched, meta, titles)
-        return set(resolved.values())
-    targets: Set[str] = set()
-    for username in meta:
-        if username == self_wxid:
-            continue
-        if is_exportable_user(username):
-            targets.add(username)
-    for username in titles:
-        if username != self_wxid and is_exportable_user(username):
-            targets.add(username)
-    for conn in shard_conns:
-        try:
-            for (username,) in conn.execute("SELECT user_name FROM Name2Id").fetchall():
-                username = str(username or "").strip()
-                if username and username != self_wxid and is_exportable_user(username):
-                    targets.add(username)
-        except Exception:
-            continue
-    return targets
 
 
-def export_messages_from_decrypted(
-    dec_root: Path,
-    self_wxid: str,
-    watched: Sequence[str] = (),
-    watched_only: bool = False,
-    max_messages: int = 0,
-    log: Optional[Callable[[str], None]] = None,
-) -> List[Dict[str, Any]]:
-    logger = _make_log(log)
-    connections: Dict[str, Any] = {}
-    try:
-        contact_conn = _connect_decrypted(dec_root, "contact/contact.db")
-        session_conn = _connect_decrypted(dec_root, "session/session.db")
-        connections["contact"] = contact_conn
-        connections["session"] = session_conn
-        meta = load_contacts(contact_conn) if contact_conn is not None else {}
-        titles = load_session_titles(session_conn) if session_conn is not None else {}
-
-        shard_paths: List[Tuple[int, Path]] = []
-        msg_dir = dec_root / "message"
-        if msg_dir.is_dir():
-            for path in msg_dir.glob("message_*.db"):
-                tail = path.stem[len("message_"):]
-                if tail.isdigit():
-                    shard_paths.append((int(tail), path))
-        shard_paths.sort()
-        shard_conns: List[Tuple[int, Path, Any]] = []
-        for index, path in shard_paths:
-            try:
-                shard_conns.append((index, path, sqlite3.connect(str(path))))
-            except Exception as exc:
-                logger(f"[本地库] 打开明文消息库失败 {path.name}：{exc}")
-
-        targets = _collect_export_targets(
-            connections, [conn for _, _, conn in shard_conns], meta, titles,
-            watched, watched_only, self_wxid,
-        )
-        if watched_only:
-            logger(f"[本地库] 导出选中会话消息：{len(targets)} 个会话")
-        else:
-            logger(f"[本地库] 导出全部会话消息：{len(targets)} 个会话")
-
-        messages: List[Dict[str, Any]] = []
-        seen_ids: Set[str] = set()
-        for shard_idx, path, conn in shard_conns:
-            try:
-                id2name = {
-                    int(rowid): str(name or "")
-                    for rowid, name in conn.execute("SELECT rowid, user_name FROM Name2Id")
-                }
-            except Exception:
-                id2name = {}
-            for username in sorted(targets):
-                table = message_table(username)
-                try:
-                    exists = conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
-                    ).fetchone()
-                except Exception:
-                    continue
-                if not exists:
-                    continue
-                meta_item = meta.get(username) or {}
-                title = (
-                    meta_item.get("display")
-                    or titles.get(username)
-                    or meta_item.get("nick")
-                    or username
-                )
-                is_group = "@chatroom" in username
-                try:
-                    sql = (
-                        f'SELECT local_id, server_id, local_type, create_time, real_sender_id, '
-                        f'message_content, compress_content FROM "{table}" ORDER BY local_id ASC'
-                    )
-                    rows = conn.execute(sql).fetchall()
-                except Exception as exc:
-                    logger(f"[本地库] 读取 {path.name} {table} 失败：{exc}")
-                    continue
-                for local_id, server_id, local_type, create_time, real_sender_id, content, compress in rows:
-                    try:
-                        rid = int(real_sender_id or 0)
-                    except (TypeError, ValueError):
-                        rid = 0
-                    sender_wxid = id2name.get(rid, "") if rid else ""
-                    raw_text = decode_message_text(
-                        content, compress, is_group=is_group, sender_wxid=sender_wxid
-                    )
-                    direction = "out" if sender_wxid and sender_wxid == self_wxid else "in"
-                    sender_meta = meta.get(sender_wxid) or {}
-                    sender_nick = (
-                        sender_meta.get("display")
-                        or (meta.get(self_wxid) or {}).get("display")
-                        or sender_wxid
-                        or None
-                    )
-                    if direction == "out":
-                        sender_nick = (meta.get(self_wxid) or {}).get("display") or "我"
-                    body = raw_text[:8000]
-                    fingerprint = "0" if not body else hashlib.md5(body.encode("utf-8")).hexdigest()[:8]
-                    local_msg_id = f"{username}:{int(create_time or 0)}:{fingerprint}"
-                    if local_msg_id in seen_ids:
-                        continue
-                    seen_ids.add(local_msg_id)
-                    item = {
-                        "sessionKey": username,
-                        "localMsgId": local_msg_id,
-                        "title": title,
-                        "direction": direction,
-                        "msgType": message_type(local_type),
-                        "content": body,
-                        "msgTime": datetime.fromtimestamp(int(create_time or 0)).strftime("%Y-%m-%dT%H:%M:%S")
-                        if create_time else None,
-                        "_createTime": int(create_time or 0),
-                        "_localId": int(local_id or 0),
-                    }
-                    if sender_wxid:
-                        item["senderWxId"] = sender_wxid
-                    if sender_nick:
-                        item["senderNick"] = sender_nick
-                    messages.append(item)
-                if max_messages and len(messages) > max_messages * 2:
-                    messages.sort(key=lambda m: (int(m.get("_createTime") or 0), int(m.get("_localId") or 0)))
-                    messages = messages[-max_messages:]
-                    seen_ids = {m["localMsgId"] for m in messages}
-        messages.sort(key=lambda m: (int(m.get("_createTime") or 0), int(m.get("_localId") or 0)))
-        if max_messages and len(messages) > max_messages:
-            messages = messages[-max_messages:]
-        for item in messages:
-            item.pop("_createTime", None)
-            item.pop("_localId", None)
-        logger(f"[本地库] 消息导出完成：{len(messages)} 条")
-        return messages
-    finally:
-        for conn in connections.values():
-            try:
-                if conn is not None:
-                    conn.close()
-            except Exception:
-                pass
-        for entry in (shard_conns if 'shard_conns' in locals() else []):
-            try:
-                entry[2].close()
-            except Exception:
-                pass
 
 
-def export_friends_from_decrypted(dec_root: Path, self_wxid: str,
-                                  log: Optional[Callable[[str], None]] = None) -> List[Dict[str, Any]]:
-    logger = _make_log(log)
-    contact_conn = _connect_decrypted(dec_root, "contact/contact.db")
-    if contact_conn is None:
-        logger("[本地库] 没有解密的 contact.db，跳过好友导出")
-        return []
-    try:
-        return _friend_rows({"contact": contact_conn}, self_wxid)
-    finally:
-        contact_conn.close()
 
 
 # ---------------------------------------------------------------------------
 # 刷新：取钥 -> 解密 -> 导出
 # ---------------------------------------------------------------------------
 
-def refresh_wechat_data(
-    *,
-    data_dir: Optional[Path] = None,
-    db_dir: str = "",
-    data_root: str = "",
-    wxid: str = "",
-    watched: Sequence[str] = (),
-    export_scope: str = "all",
-    max_messages: int = 0,
-    include_media: bool = True,
-    log: Optional[Callable[[str], None]] = None,
-) -> Dict[str, Any]:
-    """刷新本机微信数据：取钥、解密到 decrypted/、导出 friends/messages。"""
-    logger = _make_log(log)
-    t0 = time.time()
-    data_dir = Path(data_dir) if data_dir else (Path.cwd() / "wechat_data")
-    data_dir.mkdir(parents=True, exist_ok=True)
-    db_dir_path, resolved_db_dir = resolve_db_dir(data_root, wxid, db_dir, logger)
-    logger(f"[本地库] 微信数据库：{resolved_db_dir}")
-    account_dir = resolved_db_dir.parent
-    folder_wxid = guess_wxid(account_dir)
-    configured_wxid = (wxid or "").strip()
-    if configured_wxid in ("—", "-", "未连接") or not configured_wxid.startswith("wxid_"):
-        configured_wxid = ""
-    self_wxid = folder_wxid or configured_wxid
-    if folder_wxid and configured_wxid and folder_wxid != configured_wxid:
-        logger(f"[本地库] 控件返回账号 {configured_wxid} 与数据库目录 {folder_wxid} 不一致，以数据库目录为准")
-    logger(f"[本地库] 当前账号 wxid={self_wxid or '未知'}")
-
-    keys_file = data_dir / "all_keys.json"
-    dec_root = data_dir / "decrypted"
-    export_dir = data_dir / "export"
-    dec_root.mkdir(parents=True, exist_ok=True)
-    export_dir.mkdir(parents=True, exist_ok=True)
-
-    keys, missing = ensure_keys(
-        resolved_db_dir, keys_file, logger, include_media=include_media, allow_scan=True
-    )
-    rels = relevant_db_files(resolved_db_dir, include_media=include_media)
-    core_ok = any(rel.startswith("contact/") for rel in keys) and any(
-        rel.startswith("message/message_") for rel in keys
-    )
-    if not core_ok:
-        raise WeChatKeysUnavailable(
-            "没有取到 contact/message 数据库密钥。请先登录 PC 微信，并用管理员身份运行后重试。"
-        )
-    logger(f"[本地库] 密钥就绪：{len(keys)}/{len(rels)} 个数据库")
-
-    decrypted: List[str] = []
-    failed: List[Dict[str, str]] = []
-    for rel in rels:
-        key_hex = keys.get(rel)
-        if not key_hex:
-            failed.append({"rel": rel, "reason": "缺少密钥"})
-            continue
-        try:
-            decrypt_database(resolved_db_dir / rel, key_hex, dec_root / rel, logger)
-            decrypted.append(rel)
-        except Exception as exc:
-            failed.append({"rel": rel, "reason": str(exc)})
-            logger(f"[本地库] 解密失败 {rel}：{exc}")
-    logger(f"[本地库] 解密完成：成功 {len(decrypted)} 个，失败 {len(failed)} 个")
-    if not decrypted:
-        raise WeChatDBError("没有成功解密任何数据库，无法导出。")
-
-    friends = export_friends_from_decrypted(dec_root, self_wxid, logger)
-    (export_dir / "friends.json").write_text(
-        json.dumps(friends, ensure_ascii=False), encoding="utf-8"
-    )
-    logger(f"[本地库] friends.json：{len(friends)} 条")
-
-    watched_only = str(export_scope or "").lower() == "watched"
-    messages = export_messages_from_decrypted(
-        dec_root, self_wxid, watched=watched, watched_only=watched_only,
-        max_messages=int(max_messages or 0), log=logger,
-    )
-    (export_dir / "messages.json").write_text(
-        json.dumps(messages, ensure_ascii=False), encoding="utf-8"
-    )
-    logger(f"[本地库] messages.json：{len(messages)} 条")
-
-    elapsed = time.time() - t0
-    logger(
-        f"[本地库] 刷新完成：{len(decrypted)} 个库，好友 {len(friends)}，消息 {len(messages)}，"
-        f"用时 {elapsed:.1f}s -> {data_dir}"
-    )
-    return {
-        "db_dir": str(resolved_db_dir),
-        "data_root": str(db_dir_path),
-        "account_dir": str(account_dir),
-        "self_wxid": self_wxid,
-        "data_dir": str(data_dir),
-        "export_dir": str(export_dir),
-        "decrypted": decrypted,
-        "failed": failed,
-        "keys": len(keys),
-        "missing_keys": missing,
-        "friends": len(friends),
-        "messages": len(messages),
-        "elapsed": elapsed,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -2053,24 +1662,4 @@ def self_test() -> None:
 
 
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description=f"{APP_NAME} 本机微信数据库刷新")
-    parser.add_argument("--wxid", default="")
-    parser.add_argument("--db-dir", default="")
-    parser.add_argument("--data-root", default="")
-    parser.add_argument("--data-dir", default="")
-    parser.add_argument("--watched", default="", help="逗号分隔的监听会话名")
-    parser.add_argument("--scope", default="all", choices=["all", "watched"])
-    parser.add_argument("--max-messages", type=int, default=0)
-    args = parser.parse_args()
-    summary = refresh_wechat_data(
-        data_dir=Path(args.data_dir) if args.data_dir else None,
-        db_dir=args.db_dir,
-        data_root=args.data_root,
-        wxid=args.wxid,
-        watched=[x.strip() for x in args.watched.split(",") if x.strip()],
-        export_scope=args.scope,
-        max_messages=args.max_messages,
-    )
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    self_test()

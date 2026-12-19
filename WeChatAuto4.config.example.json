@@ -11,10 +11,7 @@
     "db_dir": "C:\\xwechat_files\\wxid_xxx\\db_storage",
     "data_root": "C:\\xwechat_files",
     "remembered": {},
-    "poll_ms": 50,
-    "export_scope": "all",
-    "max_messages": 0,
-    "include_media": true
+    "poll_ms": 50
   },
   "send": {
     "delay": 0,

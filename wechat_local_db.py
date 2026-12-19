@@ -46,6 +46,13 @@ KEY_SIZE = 32
 SALT_SIZE = 16
 RESERVE_SIZE = 80
 HEX_KEY_RE = re.compile(rb"x'([0-9a-fA-F]{64,192})'")
+# 微信 4.2+ 的 WCDB Config.Cipher 配置对象。密钥在内存中不再是明文 x'...'，
+# 而是用固定掩码 XOR 后存放在该对象里；以下布局按 4.2.0.13 验证。
+CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
+CIPHER_XOR_MASK = bytes.fromhex(
+    "d2c7442458020000004889442450488b450048844c2448488944254048584c24"
+)
+CIPHER_KEY_RE = re.compile(rb"[xX]'([0-9a-fA-F]{64}(?:[0-9a-fA-F]{32})?)'")
 MESSAGE_TABLE = "Msg_"
 KEY_SCAN_LOCK = threading.Lock()
 
@@ -531,6 +538,145 @@ def _iter_regions(handle: int):
         addr = nxt
 
 
+def _find_memory_patterns(
+    handle: int,
+    patterns: Sequence[bytes],
+    limit: int,
+    logger: Callable[[str], None],
+    label: str,
+) -> List[int]:
+    """在进程可读内存里查找字节模式；分块读取并保留重叠，返回命中地址。"""
+    patterns = [bytes(p) for p in patterns if p]
+    if not patterns:
+        return []
+    max_len = max(len(p) for p in patterns)
+    hits: List[int] = []
+    seen: Set[int] = set()
+    for base, size in _iter_regions(handle):
+        offset = 0
+        while offset < size:
+            size_now = min(4 * 1024 * 1024, size - offset)
+            data = _read_mem(handle, base + offset, size_now)
+            if not data:
+                break
+            for pattern in patterns:
+                start = 0
+                while True:
+                    index = data.find(pattern, start)
+                    if index < 0:
+                        break
+                    address = base + offset + index
+                    if address not in seen:
+                        seen.add(address)
+                        hits.append(address)
+                        if len(hits) >= limit:
+                            logger(
+                                f"[本地库] {label} 内存模式命中达到上限 {limit}，"
+                                "可能版本布局已变化"
+                            )
+                            return hits
+                    start = index + 1
+            if len(data) < size_now or offset + size_now >= size:
+                break
+            offset += max(1, size_now - (max_len - 1))
+    return hits
+
+
+def _config_cipher_candidates(handle: int, logger: Callable[[str], None]) -> Set[str]:
+    """读取 4.2+ Config.Cipher 对象，返回 XOR 解码后的候选密钥。"""
+    names = _find_memory_patterns(handle, [CIPHER_NAME], 32, logger, "Cipher 名称")
+    if not names:
+        return set()
+    pairs = [
+        struct.pack("<QQ", address, len(CIPHER_NAME))
+        for address in names
+    ]
+    nodes = _find_memory_patterns(handle, pairs, 4096, logger, "Cipher 配置")
+    candidates: Set[str] = set()
+    for address in nodes:
+        node = _read_mem(handle, address - 0x10, 0x50)
+        if not node or len(node) < 0x30:
+            continue
+        config = struct.unpack_from("<Q", node, 0x28)[0]
+        if not config:
+            continue
+        obj = _read_mem(handle, config + 0x88, 0x28)
+        if not obj or len(obj) < 0x18:
+            continue
+        pointer = struct.unpack_from("<Q", obj, 0x08)[0]
+        length = struct.unpack_from("<Q", obj, 0x10)[0]
+        if not pointer or length <= 0 or length > 1024:
+            continue
+        blob = _read_mem(handle, pointer, int(length))
+        if not blob:
+            continue
+        decoded = bytes(
+            byte ^ CIPHER_XOR_MASK[index % len(CIPHER_XOR_MASK)]
+            for index, byte in enumerate(blob)
+        )
+        for match in CIPHER_KEY_RE.finditer(decoded):
+            candidates.add(match.group(1)[:64].decode("ascii", "ignore").lower())
+            if len(candidates) >= 512:
+                logger("[本地库] Config.Cipher 候选密钥达到上限 512，停止收集")
+                return candidates
+    return candidates
+
+
+def _scan_config_cipher_keys(
+    pids: Sequence[Tuple[int, int]],
+    page1_by_salt: Dict[str, bytes],
+    remaining: Set[str],
+    logger: Callable[[str], None],
+) -> Dict[str, str]:
+    """4.2+ 兜底取钥：读取 Config.Cipher 候选，并用 page1 HMAC 校验。"""
+    candidates: Set[str] = set()
+    opened_any = False
+    for pid, _mem_kb in pids:
+        handle = _kernel32().OpenProcess(_PROCESS_VM_READ | _PROCESS_QUERY_INFORMATION, False, pid)
+        if not handle:
+            continue
+        opened_any = True
+        try:
+            found_here = _config_cipher_candidates(handle, logger)
+            candidates.update(found_here)
+            if len(candidates) >= 512:
+                break
+        except Exception as exc:
+            logger(f"[本地库] 读取 PID={pid} 的 Config.Cipher 失败：{exc}")
+        finally:
+            _kernel32().CloseHandle(ctypes.c_void_p(handle))
+    if not candidates:
+        if not opened_any:
+            logger("[本地库] 无法打开微信进程读取 Config.Cipher，可能权限不足")
+        else:
+            logger("[本地库] 没有读到 Config.Cipher 候选密钥")
+        return {}
+
+    logger(f"[本地库] 读取到 {len(candidates)} 个 Config.Cipher 候选密钥，开始校验")
+    found: Dict[str, str] = {}
+    for key_hex in candidates:
+        try:
+            key_bytes = bytes.fromhex(key_hex)
+        except ValueError:
+            continue
+        for salt in list(remaining):
+            page1 = page1_by_salt.get(salt)
+            if not page1:
+                continue
+            if verify_enc_key(key_bytes, page1):
+                found[salt] = key_hex.lower()
+                remaining.discard(salt)
+                logger(
+                    f"[本地库] 找到密钥 PID=Config.Cipher salt={salt[:8]}…，"
+                    f"剩余 {len(remaining)} 个"
+                )
+                if not remaining:
+                    break
+        if not remaining:
+            break
+    return found
+
+
 def _scan_memory_for_keys(
     data: bytes,
     page1_by_salt: Dict[str, bytes],
@@ -657,13 +803,25 @@ def scan_memory_keys(
             finally:
                 _kernel32().CloseHandle(ctypes.c_void_p(handle))
 
+        if remaining:
+            # 4.2.0.13 不再把明文 x'key+salt' 放在内存里，改查 Config.Cipher。
+            logger("[本地库] 尝试微信 4.2+ 的 Config.Cipher 取钥方式…")
+            try:
+                cipher_found = _scan_config_cipher_keys(
+                    pids, page1_by_salt, remaining, logger
+                )
+                if cipher_found:
+                    found.update(cipher_found)
+            except Exception as exc:
+                logger(f"[本地库] Config.Cipher 取钥失败：{exc}")
+
         if not found:
             if permission_denied and not opened_any:
                 raise WeChatKeysUnavailable("读取微信进程内存被拒绝，请用管理员身份运行本程序后再刷新。")
             raise WeChatKeysUnavailable(
                 "没有在微信进程内存里找到数据库密钥。请确认微信已登录、程序有管理员权限；"
-                "如果当前是微信 4.2 及以上，内存取钥格式可能已变化，可先使用已有的 all_keys.json 密钥缓存，"
-                "或切回 4.1.9 后再取钥。"
+                "如果当前是微信 4.2 及以上，程序已尝试明文密钥和 Config.Cipher 两种方式；"
+                "仍失败时请先使用已有的 all_keys.json 缓存，或等待适配你的微信小版本。"
             )
 
         result: Dict[str, str] = {}

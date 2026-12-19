@@ -5335,7 +5335,7 @@ class WeChatDBDialog(tk.Toplevel):
     def _build(self):
         tk.Label(self, text="账号与数据源", font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", padx=12, pady=(12, 0))
         tk.Label(
-            self, text="连接当前登录的微信数据库；连接成功后自动记住，下次免重取。",
+            self, text="扫描本机多个微信账号；连接成功后自动记住，下次免重取。",
             fg="#667",
         ).pack(anchor="w", padx=12, pady=(2, 8))
 
@@ -5358,6 +5358,12 @@ class WeChatDBDialog(tk.Toplevel):
         form_row(self, "wxid", self.wxid_var)
         form_row(self, "session.db", self.session_var)
         form_row(self, "微信号 / 备注", self.alias_var)
+        tk.Label(
+            self,
+            text="扫描会自动查找本机所有固定磁盘、Windows 用户目录以及常见的 xwechat_files / WeChat Files 目录；"
+                 "database_root 可以留空，也可以填写额外的自定义目录。",
+            fg="#667", wraplength=740, justify="left",
+        ).pack(anchor="w", padx=12, pady=(2, 0))
 
         key_row = tk.Frame(self)
         key_row.pack(fill="x", padx=12, pady=4)

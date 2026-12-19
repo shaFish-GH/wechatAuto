@@ -113,17 +113,72 @@ def _candidate_roots(data_root: str = "") -> List[Path]:
     add(os.environ.get("WECHAT_DATA_DIR"))
     add(os.environ.get("WECHAT_FILES"))
     home = Path.home()
-    add(home / "xwechat_files")
-    add(home / "Documents" / "xwechat_files")
-    add(home / "文档" / "xwechat_files")
-    add(home / "Desktop" / "xwechat_files")
-    add(home / "WeChat Files")
-    add(home / "Documents" / "WeChat Files")
+    for base in (home, home / "Documents", home / "文档", home / "Desktop"):
+        add(base / "xwechat_files")
+        add(base / "WeChat Files")
+
+    def add_user_profiles(users_dir: Path) -> None:
+        try:
+            users = [item for item in users_dir.iterdir() if item.is_dir()]
+        except OSError:
+            return
+        for user in users:
+            for base in (user, user / "Documents", user / "文档", user / "Desktop"):
+                add(base / "xwechat_files")
+                add(base / "WeChat Files")
+
     if os.name == "nt":
-        for drive in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-            add(f"{drive}:\\xwechat_files")
-            add(f"{drive}:\\WeChat Files")
-            add(f"{drive}:\\Program Files\\Tencent\\WeChat\\WeChat Files")
+        import ctypes
+        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            drive = f"{letter}:\\"
+            try:
+                if ctypes.windll.kernel32.GetDriveTypeW(drive) != 3:  # DRIVE_FIXED
+                    continue
+            except Exception:
+                continue
+            root = Path(drive)
+            add(root / "xwechat_files")
+            add(root / "WeChat Files")
+            add(root / "Program Files" / "Tencent" / "WeChat" / "WeChat Files")
+            add(root / "Program Files (x86)" / "Tencent" / "WeChat" / "WeChat Files")
+            add_user_profiles(root / "Users")
+
+            # 有些机器把 xwechat_files 放在自定义目录。对固定磁盘做有限深度搜索，
+            # 跳过系统/缓存目录，避免每次扫描都遍历整个 C 盘。
+            skip = {
+                "windows", "program files", "program files (x86)", "programdata",
+                "$recycle.bin", "system volume information", "recovery", "perflogs",
+                "appdata", "node_modules", ".git", "venv", ".venv", "site-packages",
+                "build", "dist", "dist-newstyle", "__pycache__",
+            }
+            stack = [(root, 0)]
+            seen: Set[str] = set()
+            while stack:
+                current, depth = stack.pop()
+                try:
+                    key = str(current).lower()
+                except Exception:
+                    continue
+                if key in seen:
+                    continue
+                seen.add(key)
+                name = current.name.lower()
+                if name in ("xwechat_files", "wechat files"):
+                    add(current)
+                    continue
+                if depth >= 4:
+                    continue
+                try:
+                    children = list(current.iterdir())
+                except OSError:
+                    continue
+                for child in children:
+                    if child.is_dir() and child.name.lower() not in skip:
+                        stack.append((child, depth + 1))
+    else:
+        for base in (home, home / "Documents", home / "Desktop"):
+            add(base / "xwechat_files")
+            add(base / "WeChat Files")
     return roots
 
 

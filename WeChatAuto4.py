@@ -51,24 +51,56 @@ def local_db_module():
         raise RuntimeError(f"本机微信数据模块加载失败：{exc}") from exc
 
 C = {
-    "header": "#16375c",
-    "header_btn": "#24507f",
+    "header": "#10243f",
+    "header_btn": "#1d3d66",
     "ai_btn": "#2f6bff",
-    "page": "#eef3f8",
+    "page": "#eef2f7",
     "card": "#ffffff",
-    "line": "#d5deea",
-    "text": "#1d2a3a",
-    "muted": "#6b7c90",
-    "account": "#5b4ce0",
-    "log": "#121a26",
-    "log_fg": "#d5e2f2",
-    "save": "#0e8f55",
+    "line": "#d7e0ea",
+    "text": "#1b2838",
+    "muted": "#66788c",
+    "account": "#3d4fd6",
+    "log": "#101826",
+    "log_fg": "#d7e4f4",
+    "save": "#0f8a56",
     "load": "#d9f3e6",
-    "connect": "#2f6fed",
-    "start": "#1aa35a",
-    "stop": "#e5534b",
-    "on": "#2f6fed",
+    "connect": "#2563eb",
+    "start": "#159a57",
+    "stop": "#dc4c45",
+    "on": "#2563eb",
+    "chip": "#f4f7fb",
+    "soft": "#eef4ff",
 }
+FONT = ("Microsoft YaHei UI", 9)
+FONT_B = ("Microsoft YaHei UI", 9, "bold")
+FONT_TITLE = ("Microsoft YaHei UI", 14, "bold")
+LAYOUT_WIDE = 900
+
+
+def dpi_scale(widget):
+    try:
+        dpi = float(widget.winfo_fpixels("1i"))
+    except (tk.TclError, AttributeError, TypeError, ValueError):
+        dpi = 96.0
+    if dpi < 72:
+        dpi = 96.0
+    return dpi / 96.0
+
+
+def ui_px(widget, width):
+    return int(round(max(int(width), 1) / dpi_scale(widget)))
+
+
+def bind_wrap(win, label, pad=36):
+    def on_resize(event):
+        if event.widget is win:
+            try:
+                label.configure(wraplength=max(220, event.width - pad))
+            except tk.TclError:
+                return
+
+    win.bind("<Configure>", on_resize, add="+")
+    return label
 
 
 def default_rules():
@@ -1881,9 +1913,11 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_NAME)
-        self.geometry("1180x720")
-        self.minsize(1040, 640)
+        self._place_main_window()
+        scale = dpi_scale(self)
+        self.minsize(int(560 * scale), int(480 * scale))
         self.configure(bg=C["page"])
+        self._apply_theme()
         self.cfg = self._load()
         self.lock = threading.Lock()
         self.events = queue.Queue()
@@ -1911,7 +1945,18 @@ class App(tk.Tk):
         self._monitor_groups = []
         self._updating_group_list = False
         self.lbl_data = None
+        self._layout = ""
+        self._wrap_labels = []
+        self._send_fields = []
+        self._action_buttons = []
+        self._header_actions = []
+        self._target_mode = ""
+        self._quote_mode = ""
+        self._badge_mode = ""
+        self._field_cols = 0
         self._build()
+        self.bind("<Configure>", self._on_root_configure)
+        self.after(200, self._watch_size)
         self.update_idletasks()
         child = int(self.winfo_id())
         root = ctypes.windll.user32.GetAncestor(child, 2)
@@ -2001,137 +2046,213 @@ class App(tk.Tk):
         name = self.cfg.get("active_group") or "默认模板（新加入的群会复制它）"
         self.var_scope.set(f"当前规则：{name}")
 
+    def _place_main_window(self):
+        screen_w = max(self.winfo_screenwidth(), 800)
+        screen_h = max(self.winfo_screenheight(), 600)
+        scale = dpi_scale(self)
+        width = min(int(1180 * scale), max(int(860 * scale), screen_w - 80))
+        height = min(int(820 * scale), max(int(620 * scale), screen_h - 90))
+        x = max((screen_w - width) // 2, 0)
+        y = max((screen_h - height) // 2, 0)
+        self.geometry(f"{width}x{height}+{x}+{y}")
+
+    def _apply_theme(self):
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("TCombobox", padding=3)
+        style.configure("Treeview", rowheight=24, font=FONT)
+        style.configure("Treeview.Heading", font=FONT_B)
+
     def _build(self):
         self._header()
         self._status()
-        body = tk.Frame(self, bg=C["page"])
-        body.pack(fill="both", expand=True, padx=10, pady=8)
-        left = tk.Frame(body, bg=C["page"], width=420)
-        left.pack(side="left", fill="y")
-        left.pack_propagate(False)
-        right = tk.Frame(body, bg=C["page"])
-        right.pack(side="left", fill="both", expand=True, padx=(10, 0))
-        self._left(left)
-        self._right(right)
+        self._actions()
+        self._shell = tk.Frame(self, bg=C["page"])
+        self._shell.pack(fill="both", expand=True)
+        self._canvas = tk.Canvas(self._shell, bg=C["page"], highlightthickness=0, bd=0)
+        self._scroll = ttk.Scrollbar(self._shell, orient="vertical", command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=self._scroll.set)
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self._page = tk.Frame(self._canvas, bg=C["page"])
+        self._page_id = self._canvas.create_window((0, 0), window=self._page, anchor="nw")
+        self._left_pane = tk.Frame(self._page, bg=C["page"])
+        self._right_pane = tk.Frame(self._page, bg=C["page"])
+        self._left(self._left_pane)
+        self._right(self._right_pane)
+        self._page.bind("<Configure>", self._sync_scrollregion)
+        self._canvas.bind("<Configure>", self._on_canvas_configure)
+        self.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.after(40, lambda: self._apply_layout(self.winfo_width()))
 
     def _header(self):
-        bar = tk.Frame(self, bg=C["header"], height=52)
-        bar.pack(fill="x")
-        bar.pack_propagate(False)
-        tk.Label(bar, text="微信自动回复", bg=C["header"], fg="white", font=("Microsoft YaHei UI", 13, "bold")).pack(side="left", padx=14)
-        self.lbl_link = tk.Label(bar, text="未连接微信", bg=C["header"], fg="#ffd7a8", font=("Microsoft YaHei UI", 9))
-        self.lbl_link.pack(side="left", padx=8)
-        actions = tk.Frame(bar, bg=C["header"])
-        actions.pack(side="right", padx=10)
-        self.btn_voice = self._hbtn(actions, "语音回复", self.open_voice, C["header_btn"])
-        self.btn_voice.pack(side="right", padx=3)
-        for text, cmd in (
-            ("高级设置", self.open_advanced),
-            ("发送测试", self.open_test),
-        ):
-            self._hbtn(actions, text, cmd, C["header_btn"]).pack(side="right", padx=3)
+        self._header_bar = tk.Frame(self, bg=C["header"])
+        self._header_bar.pack(fill="x")
+        self._header_brand = tk.Frame(self._header_bar, bg=C["header"])
+        tk.Label(self._header_brand, text="微信自动回复", bg=C["header"], fg="white", font=FONT_TITLE).pack(side="left")
+        self.lbl_link = tk.Label(self._header_brand, text="未连接微信", bg=C["header"], fg="#ffd7a8", font=FONT)
+        self.lbl_link.pack(side="left", padx=(10, 0))
+        self._header_btns = tk.Frame(self._header_bar, bg=C["header"])
+        self.btn_voice = self._hbtn(self._header_btns, "语音回复", self.open_voice, C["header_btn"])
+        self._header_actions = [
+            self._hbtn(self._header_btns, "发送测试", self.open_test, C["header_btn"]),
+            self._hbtn(self._header_btns, "高级设置", self.open_advanced, C["header_btn"]),
+            self.btn_voice,
+        ]
+        self._place_header("wide")
+
+    def _place_header(self, mode):
+        self._header_brand.pack_forget()
+        self._header_btns.pack_forget()
+        for btn in self._header_actions:
+            btn.pack_forget()
+        if mode == "wide":
+            self._header_brand.pack(side="left", padx=16, pady=12)
+            self._header_btns.pack(side="right", padx=12, pady=10)
+            for btn in self._header_actions:
+                btn.pack(side="left", padx=4)
+        else:
+            self._header_brand.pack(fill="x", padx=14, pady=(10, 4))
+            self._header_btns.pack(fill="x", padx=10, pady=(0, 10))
+            for btn in self._header_actions:
+                btn.pack(side="left", padx=4, pady=2)
 
     def _hbtn(self, parent, text, cmd, bg):
-        return tk.Button(parent, text=text, command=cmd, bg=bg, fg="white", relief="flat", padx=10, pady=4, font=("Microsoft YaHei UI", 9), cursor="hand2")
+        return tk.Button(
+            parent, text=text, command=cmd, bg=bg, fg="white", relief="flat",
+            padx=12, pady=5, font=FONT, cursor="hand2", activebackground="#2a527f", activeforeground="white",
+        )
 
     def _status(self):
-        row = tk.Frame(self, bg="#f7f9fc", height=32)
-        row.pack(fill="x")
-        self.lbl_run = tk.Label(row, text="未连接", bg="#f7f9fc", fg=C["text"], font=("Microsoft YaHei UI", 9))
-        self.lbl_run.pack(side="left", padx=12)
-        self.lbl_slot = tk.Label(row, text="当前配置  主设置", bg="#f7f9fc", fg=C["on"], font=("Microsoft YaHei UI", 9))
-        self.lbl_slot.pack(side="left", padx=12)
-        self.lbl_data = tk.Label(row, text="数据库：未连接", bg="#f7f9fc", fg=C["muted"], font=("Microsoft YaHei UI", 9))
-        self.lbl_data.pack(side="left", padx=12)
-        self.lbl_grabbed = tk.Label(row, text="已抢 0 单", bg="#f7f9fc", fg=C["text"], font=("Microsoft YaHei UI", 9))
-        self.lbl_grabbed.pack(side="right", padx=12)
+        self._status_row = tk.Frame(self, bg=C["chip"], highlightbackground=C["line"], highlightthickness=1)
+        self._status_row.pack(fill="x")
+        self.lbl_run = tk.Label(self._status_row, text="未连接", bg=C["chip"], fg=C["text"], font=FONT)
+        self.lbl_slot = tk.Label(self._status_row, text="当前配置  主设置", bg=C["chip"], fg=C["on"], font=FONT)
+        self.lbl_data = tk.Label(self._status_row, text="数据库：未连接", bg=C["chip"], fg=C["muted"], font=FONT)
+        self.lbl_grabbed = tk.Label(self._status_row, text="已抢 0 单", bg=C["chip"], fg=C["text"], font=FONT_B)
+        self._status_labels = (self.lbl_run, self.lbl_slot, self.lbl_data, self.lbl_grabbed)
+        self._place_status("wide")
 
-    def _card(self, parent, title):
+    def _place_status(self, mode):
+        for label in self._status_labels:
+            label.grid_forget()
+        for col in range(4):
+            self._status_row.columnconfigure(col, weight=0)
+        if mode == "wide":
+            for col, label in enumerate(self._status_labels):
+                self._status_row.columnconfigure(col, weight=1 if col < 3 else 0)
+                label.grid(row=0, column=col, sticky="w", padx=12, pady=7)
+            self.lbl_grabbed.grid_configure(sticky="e")
+        else:
+            self._status_row.columnconfigure(0, weight=1)
+            self._status_row.columnconfigure(1, weight=1)
+            self.lbl_run.grid(row=0, column=0, sticky="w", padx=12, pady=(7, 2))
+            self.lbl_grabbed.grid(row=0, column=1, sticky="e", padx=12, pady=(7, 2))
+            self.lbl_slot.grid(row=1, column=0, sticky="w", padx=12, pady=(2, 7))
+            self.lbl_data.grid(row=1, column=1, sticky="e", padx=12, pady=(2, 7))
+
+    def _card(self, parent, title, expand=False):
         box = tk.Frame(parent, bg=C["card"], highlightbackground=C["line"], highlightthickness=1)
-        box.pack(fill="x", pady=(0, 8))
-        tk.Label(box, text=title, bg=C["card"], fg=C["text"], font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", padx=10, pady=(8, 2))
+        box.pack(fill="both" if expand else "x", expand=expand, pady=(0, 10))
+        tk.Label(box, text=title, bg=C["card"], fg=C["text"], font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", padx=12, pady=(10, 2))
         return box
+
+    def _hint(self, parent, text):
+        label = tk.Label(parent, text=text, bg=C["card"], fg=C["muted"], font=("Microsoft YaHei UI", 8), justify="left", anchor="w")
+        label.pack(fill="x", padx=12, pady=(0, 10))
+        self._wrap_labels.append(label)
+        return label
 
     def _left(self, parent):
         box = self._card(parent, "监听的群")
-        tk.Button(box, text="添加群聊 / 私聊", command=self.open_groups, bg="#eaf1ff", fg=C["on"], relief="flat", font=("Microsoft YaHei UI", 9)).pack(fill="x", padx=10, pady=6)
+        tk.Button(box, text="添加群聊 / 私聊", command=self.open_groups, bg=C["soft"], fg=C["on"], relief="flat", font=FONT, cursor="hand2").pack(fill="x", padx=12, pady=6)
         head = tk.Frame(box, bg=C["card"])
-        head.pack(fill="x", padx=10)
-        self.lbl_group_count = tk.Label(head, text="已选群聊（0）", bg=C["card"], fg=C["text"], font=("Microsoft YaHei UI", 9))
+        head.pack(fill="x", padx=12)
+        self.lbl_group_count = tk.Label(head, text="已选群聊（0）", bg=C["card"], fg=C["text"], font=FONT)
         self.lbl_group_count.pack(side="left")
-        tk.Button(head, text="清空选中", command=self.clear_groups, relief="flat", bg=C["card"], fg=C["on"]).pack(side="right")
-        self.group_list = tk.Listbox(box, height=6, selectmode="extended", exportselection=False, font=("Microsoft YaHei UI", 10))
-        self.group_list.pack(fill="x", padx=10, pady=4)
+        tk.Button(head, text="清空选中", command=self.clear_groups, relief="flat", bg=C["card"], fg=C["on"], cursor="hand2").pack(side="right")
+        self.group_list = tk.Listbox(box, height=5, selectmode="extended", exportselection=False, font=("Microsoft YaHei UI", 10), relief="flat", highlightthickness=1, highlightbackground=C["line"])
+        self.group_list.pack(fill="both", expand=True, padx=12, pady=6)
         self.group_list.bind("<<ListboxSelect>>", self._on_group_select)
-        tk.Label(box, text="点群名编辑规则；高亮的群才是本次监听对象，可 Ctrl/Shift 多选。", bg=C["card"], fg=C["muted"], font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=10, pady=(0, 8))
+        self._hint(box, "点群名编辑规则；高亮的群才是本次监听对象，可 Ctrl/Shift 多选。")
 
         box = self._card(parent, "目标用户管理")
-        row = tk.Frame(box, bg=C["card"])
-        row.pack(fill="x", padx=10, pady=(0, 8))
+        self._target_row = tk.Frame(box, bg=C["card"])
+        self._target_row.pack(fill="x", padx=12, pady=(0, 12))
         self.var_all = tk.BooleanVar(value=True)
-        tk.Checkbutton(row, text="回复所有人（不限制特定用户）", variable=self.var_all, bg=C["card"], font=("Microsoft YaHei UI", 9)).pack(side="left")
-        tk.Button(row, text="选择回复目标", command=self.open_targets, relief="flat", bg="#eef3f8").pack(side="right")
+        self._target_check = tk.Checkbutton(self._target_row, text="回复所有人（不限制特定用户）", variable=self.var_all, bg=C["card"], font=FONT)
+        self._target_btn = tk.Button(self._target_row, text="选择回复目标", command=self.open_targets, relief="flat", bg=C["page"], cursor="hand2")
+        self._place_target("wide")
 
-        box = tk.Frame(parent, bg=C["card"], highlightbackground=C["line"], highlightthickness=1)
-        box.pack(fill="both", expand=True)
-        tk.Label(box, text="运行日志", bg=C["card"], fg=C["text"], font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", padx=10, pady=(8, 2))
-        self.log = tk.Text(box, bg=C["log"], fg=C["log_fg"], height=12, font=("Consolas", 9), relief="flat", state="disabled", takefocus=0)
-        self.log.pack(fill="both", expand=True, padx=10, pady=4)
+        box = self._card(parent, "运行日志", expand=True)
+        self._log_card = box
+        self._log_host = tk.Frame(box, bg=C["log"], height=168)
+        self._log_host.pack(fill="both", expand=True, padx=12, pady=6)
+        self.log = tk.Text(self._log_host, bg=C["log"], fg=C["log_fg"], height=8, font=("Consolas", 9), relief="flat", state="disabled", takefocus=0, wrap="word")
+        self.log.pack(fill="both", expand=True)
         foot = tk.Frame(box, bg=C["card"])
-        foot.pack(fill="x", padx=10, pady=(0, 8))
-        self.lbl_stats = tk.Label(foot, text="收到 0 | 命中 0 | 已发 0 | 失败 0 | 跳过 0", bg=C["card"], fg=C["muted"], font=("Microsoft YaHei UI", 8))
-        self.lbl_stats.pack(side="left")
-        tk.Button(foot, text="清空", command=self.clear_log, relief="flat", bg=C["card"]).pack(side="right")
+        foot.pack(fill="x", padx=12, pady=(0, 10))
+        self.lbl_stats = tk.Label(foot, text="收到 0 | 命中 0 | 已发 0 | 失败 0 | 跳过 0", bg=C["card"], fg=C["muted"], font=("Microsoft YaHei UI", 8), anchor="w", justify="left")
+        self.lbl_stats.pack(side="left", fill="x", expand=True)
+        self._wrap_labels.append(self.lbl_stats)
+        tk.Button(foot, text="清空", command=self.clear_log, relief="flat", bg=C["card"], cursor="hand2").pack(side="right")
         self.stats = {"收到": 0, "命中": 0, "已发": 0, "失败": 0, "跳过": 0}
 
     def _right(self, parent):
         source = tk.Frame(parent, bg=C["card"], highlightbackground=C["line"], highlightthickness=1)
-        source.pack(fill="x", pady=(0, 8))
+        source.pack(fill="x", pady=(0, 10))
         bar = tk.Frame(source, bg=C["account"])
         bar.pack(fill="x")
         self.btn_db = tk.Button(
             bar, text="账号与数据源（连接微信数据库）", command=self.open_wechat_db,
-            bg=C["account"], fg="white", relief="flat", font=("Microsoft YaHei UI", 9, "bold"),
-            pady=8, cursor="hand2",
+            bg=C["account"], fg="white", relief="flat", font=FONT_B,
+            pady=10, cursor="hand2", activebackground="#3344c4", activeforeground="white",
         )
         self.btn_db.pack(fill="x")
         self.lbl_db_account = tk.Label(
             source, text="未连接微信数据库", bg=C["card"], fg=C["text"],
-            font=("Microsoft YaHei UI", 9), anchor="w", padx=10, pady=6,
+            font=FONT, anchor="w", justify="left", padx=12, pady=8,
         )
         self.lbl_db_account.pack(fill="x")
+        self._wrap_labels.append(self.lbl_db_account)
 
         send = tk.Frame(parent, bg=C["card"], highlightbackground=C["line"], highlightthickness=1)
         send.pack(fill="x")
-        tk.Label(send, text="发送", bg=C["card"], fg=C["text"], font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", padx=10, pady=(8, 4))
-        grid = tk.Frame(send, bg=C["card"])
-        grid.pack(fill="x", padx=10)
+        tk.Label(send, text="发送", bg=C["card"], fg=C["text"], font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", padx=12, pady=(10, 4))
+        self._send_grid = tk.Frame(send, bg=C["card"])
+        self._send_grid.pack(fill="x", padx=12)
         self.var_delay = tk.StringVar(value="0.00")
         self.var_grab = tk.StringVar(value="不限")
         self.var_char = tk.StringVar(value="不限")
-        self._field(grid, 0, 0, "回复延迟", self.var_delay, "秒")
-        self._field(grid, 0, 2, "字符上限", self.var_char)
-        self._field(grid, 0, 4, "抢单次数", self.var_grab)
-        quote = tk.Frame(send, bg=C["card"])
-        quote.pack(fill="x", padx=10, pady=6)
+        self._send_fields = [
+            self._make_field(self._send_grid, "回复延迟", self.var_delay, "秒"),
+            self._make_field(self._send_grid, "字符上限", self.var_char),
+            self._make_field(self._send_grid, "抢单次数", self.var_grab),
+        ]
+        self._quote_row = tk.Frame(send, bg=C["card"])
+        self._quote_row.pack(fill="x", padx=12, pady=8)
         self.var_quote = tk.BooleanVar(value=True)
-        tk.Checkbutton(quote, text="引用原消息", variable=self.var_quote, bg=C["card"], font=("Microsoft YaHei UI", 9)).pack(side="left")
-        tk.Button(quote, text="引用关键词", command=self.open_quote_keys, relief="flat", bg="#e7f8ef").pack(side="left", padx=6)
-        badges = tk.Frame(send, bg=C["card"])
-        badges.pack(fill="x", padx=10, pady=(0, 8))
-        self.btn_lists = tk.Button(badges, text="白名单词 / 黑名单词", command=self.open_lists, bg="#eaf1ff", relief="flat")
-        self.btn_lists.pack(side="left", expand=True, fill="x", padx=(0, 4))
-        self.btn_delete = tk.Button(badges, text="删除词", command=self.open_delete, bg="#fff4ec", relief="flat")
-        self.btn_delete.pack(side="left", expand=True, fill="x")
+        self._quote_check = tk.Checkbutton(self._quote_row, text="引用原消息", variable=self.var_quote, bg=C["card"], font=FONT)
+        self._quote_btn = tk.Button(self._quote_row, text="引用关键词", command=self.open_quote_keys, relief="flat", bg="#e7f8ef", cursor="hand2")
+        self._place_quote("wide")
+        self._badge_row = tk.Frame(send, bg=C["card"])
+        self._badge_row.pack(fill="x", padx=12, pady=(0, 12))
+        self.btn_lists = tk.Button(self._badge_row, text="白名单词 / 黑名单词", command=self.open_lists, bg=C["soft"], relief="flat", cursor="hand2")
+        self.btn_delete = tk.Button(self._badge_row, text="删除词", command=self.open_delete, bg="#fff4ec", relief="flat", cursor="hand2")
+        self._place_badges("wide")
 
         rules = tk.Frame(parent, bg=C["card"], highlightbackground=C["line"], highlightthickness=1)
-        rules.pack(fill="both", expand=True, pady=8)
+        rules.pack(fill="both", expand=True, pady=(10, 0))
         head = tk.Frame(rules, bg=C["card"])
-        head.pack(fill="x", padx=10, pady=(8, 2))
+        head.pack(fill="x", padx=12, pady=(10, 2))
         tk.Label(head, text="回复规则", bg=C["card"], fg=C["text"], font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
         self.var_scope = tk.StringVar()
-        tk.Label(rules, textvariable=self.var_scope, bg=C["card"], fg=C["on"], font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=10)
-        tk.Label(rules, text="勾选后才会用。同时命中时，计算优先，然后是后缀、区间、关键词、AI。", bg=C["card"], fg=C["muted"], font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=10, pady=(0, 4))
+        scope = tk.Label(rules, textvariable=self.var_scope, bg=C["card"], fg=C["on"], font=FONT, anchor="w", justify="left")
+        scope.pack(fill="x", padx=12)
+        self._wrap_labels.append(scope)
+        self._hint(rules, "勾选后才会用。同时命中时，计算优先，然后是后缀、区间、关键词、AI。")
         self.var_keyword = tk.BooleanVar()
         self.var_suffix = tk.BooleanVar()
         self.var_interval = tk.BooleanVar()
@@ -2142,30 +2263,239 @@ class App(tk.Tk):
         self._rule_row(rules, self.var_interval, "区间回复", "取两个词中间的内容", self.open_interval)
         self._rule_row(rules, self.var_calc, "计算回复", "消息里的算式直接回结果", self.open_calc)
         self._rule_row(rules, self.var_ai, "AI 回复", "交给接口判断要不要回", self.open_ai)
+        tk.Frame(rules, bg=C["card"], height=8).pack(fill="x")
 
-        run = tk.Frame(parent, bg=C["page"])
-        run.pack(fill="x")
-        tk.Button(run, text="保存配置", command=self.save_config, bg=C["save"], fg="white", relief="flat", font=("Microsoft YaHei UI", 10), height=2).pack(side="left", expand=True, fill="x", padx=(0, 4))
-        tk.Button(run, text="连接微信", command=self.connect_wechat, bg=C["connect"], fg="white", relief="flat", font=("Microsoft YaHei UI", 10), height=2).pack(side="left", expand=True, fill="x", padx=(0, 4))
-        self.btn_start = tk.Button(run, text="开始监控", command=self.start_monitor, bg=C["start"], fg="white", relief="flat", font=("Microsoft YaHei UI", 10), height=2, state="disabled")
-        self.btn_start.pack(side="left", expand=True, fill="x", padx=(0, 4))
-        tk.Button(run, text="停止监控", command=self.stop_monitor, bg=C["stop"], fg="white", relief="flat", font=("Microsoft YaHei UI", 10), height=2).pack(side="left", expand=True, fill="x")
+    def _actions(self):
+        self._run = tk.Frame(self, bg=C["page"])
+        self._run.pack(fill="x", side="bottom", padx=12, pady=(0, 10))
+        specs = (
+            ("保存配置", self.save_config, C["save"]),
+            ("连接微信", self.connect_wechat, C["connect"]),
+            ("开始监控", self.start_monitor, C["start"]),
+            ("停止监控", self.stop_monitor, C["stop"]),
+        )
+        self._action_buttons = []
+        for text, cmd, color in specs:
+            btn = tk.Button(self._run, text=text, command=cmd, bg=color, fg="white", relief="flat", font=("Microsoft YaHei UI", 10), height=2, cursor="hand2")
+            self._action_buttons.append(btn)
+        self.btn_start = self._action_buttons[2]
+        self.btn_start.config(state="disabled")
+        self._place_actions("wide")
 
-    def _field(self, parent, row, col, label, var, suffix=""):
-        tk.Label(parent, text=label, bg=C["card"], font=("Microsoft YaHei UI", 9)).grid(row=row, column=col, sticky="w", pady=4, padx=(0, 4))
-        tk.Entry(parent, textvariable=var, width=12, font=("Microsoft YaHei UI", 9)).grid(row=row, column=col + 1, sticky="w")
+    def _make_field(self, parent, label, var, suffix=""):
+        box = tk.Frame(parent, bg=C["card"])
+        tk.Label(box, text=label, bg=C["card"], font=FONT).pack(side="left")
+        tk.Entry(box, textvariable=var, width=10, font=FONT).pack(side="left", padx=(6, 4))
         if suffix:
-            tk.Label(parent, text=suffix, bg=C["card"]).grid(row=row, column=col + 1, sticky="e", padx=(0, 8))
+            tk.Label(box, text=suffix, bg=C["card"], fg=C["muted"], font=FONT).pack(side="left")
+        return box
+
+    def _pane_width(self, pane, fallback):
+        try:
+            width = pane.winfo_width()
+        except tk.TclError:
+            width = 0
+        if width <= 1:
+            return fallback
+        return ui_px(self, width)
+
+    def _place_fields(self, width):
+        pane = self._pane_width(self._right_pane, width if self._layout == "narrow" else int(width * 0.55))
+        cols = 3 if pane >= 520 else 2 if pane >= 340 else 1
+        if cols == self._field_cols:
+            return
+        self._field_cols = cols
+        for field in self._send_fields:
+            field.grid_forget()
+        for col in range(3):
+            self._send_grid.columnconfigure(col, weight=1 if col < cols else 0)
+        for index, field in enumerate(self._send_fields):
+            field.grid(row=index // cols, column=index % cols, sticky="w", padx=(0, 16), pady=4)
+
+    def _place_badges(self, mode):
+        if mode == self._badge_mode:
+            return
+        self._badge_mode = mode
+        self.btn_lists.pack_forget()
+        self.btn_delete.pack_forget()
+        if mode == "wide":
+            self.btn_lists.pack(side="left", expand=True, fill="x", padx=(0, 6))
+            self.btn_delete.pack(side="left", expand=True, fill="x")
+        else:
+            self.btn_lists.pack(fill="x", pady=(0, 6))
+            self.btn_delete.pack(fill="x")
+
+    def _place_target(self, mode):
+        if mode == self._target_mode:
+            return
+        self._target_mode = mode
+        self._target_check.pack_forget()
+        self._target_btn.pack_forget()
+        if mode == "wide":
+            self._target_check.pack(side="left")
+            self._target_btn.pack(side="right")
+        else:
+            self._target_check.pack(anchor="w")
+            self._target_btn.pack(anchor="e", pady=(6, 0))
+
+    def _place_quote(self, mode):
+        if mode == self._quote_mode:
+            return
+        self._quote_mode = mode
+        self._quote_check.pack_forget()
+        self._quote_btn.pack_forget()
+        if mode == "wide":
+            self._quote_check.pack(side="left")
+            self._quote_btn.pack(side="left", padx=6)
+        else:
+            self._quote_check.pack(anchor="w")
+            self._quote_btn.pack(anchor="w", pady=(6, 0))
+
+    def _place_log(self, mode):
+        self._log_card.pack_forget()
+        if mode == "wide":
+            self._log_host.pack_propagate(True)
+            self._log_host.configure(height=168)
+            self._log_card.pack(fill="both", expand=True, pady=(0, 10))
+        else:
+            width = max(self._left_pane.winfo_width() - 28, 240)
+            self._log_host.configure(width=width, height=168)
+            self._log_host.pack_propagate(False)
+            self._log_card.pack(fill="x", expand=False, pady=(0, 10))
+
+    def _place_actions(self, mode):
+        for btn in self._action_buttons:
+            btn.grid_forget()
+        cols = 4 if mode == "wide" else 2
+        for col in range(4):
+            self._run.columnconfigure(col, weight=1 if col < cols else 0)
+        for index, btn in enumerate(self._action_buttons):
+            btn.grid(row=index // cols, column=index % cols, sticky="ew", padx=4, pady=4)
 
     def _rule_row(self, parent, var, title, desc, cmd):
-        row = tk.Frame(parent, bg="#f8fbff", highlightbackground=C["line"], highlightthickness=1)
-        row.pack(fill="x", padx=10, pady=3)
-        tk.Checkbutton(row, variable=var, bg="#f8fbff").pack(side="left", padx=4)
-        text = tk.Frame(row, bg="#f8fbff")
-        text.pack(side="left", fill="x", expand=True)
-        tk.Label(text, text=title, bg="#f8fbff", fg=C["text"], font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
-        tk.Label(text, text=desc, bg="#f8fbff", fg=C["muted"], font=("Microsoft YaHei UI", 8)).pack(side="left", padx=8)
-        tk.Button(row, text="配置", command=cmd, relief="flat", bg="#e7eef8").pack(side="right", padx=6, pady=6)
+        row = tk.Frame(parent, bg="#f7faff", highlightbackground=C["line"], highlightthickness=1)
+        row.pack(fill="x", padx=12, pady=4)
+        tk.Checkbutton(row, variable=var, bg="#f7faff").pack(side="left", padx=6, pady=8)
+        text = tk.Frame(row, bg="#f7faff")
+        text.pack(side="left", fill="x", expand=True, pady=6)
+        tk.Label(text, text=title, bg="#f7faff", fg=C["text"], font=FONT_B, anchor="w").pack(fill="x")
+        desc_label = tk.Label(text, text=desc, bg="#f7faff", fg=C["muted"], font=("Microsoft YaHei UI", 8), anchor="w", justify="left")
+        desc_label.pack(fill="x")
+        self._wrap_labels.append(desc_label)
+        tk.Button(row, text="配置", command=cmd, relief="flat", bg="#e7eef8", cursor="hand2").pack(side="right", padx=8, pady=8)
+
+    def _on_root_configure(self, event):
+        if event.widget is self:
+            self._apply_layout(event.width)
+
+    def _watch_size(self):
+        try:
+            self._apply_layout(self.winfo_width())
+        except tk.TclError:
+            return
+        self.after(250, self._watch_size)
+
+    def _on_canvas_configure(self, event):
+        self._canvas.itemconfigure(self._page_id, width=event.width)
+        self._fit_page_height(event.height)
+
+    def _sync_scrollregion(self, _event=None):
+        self._fit_page_height(self._canvas.winfo_height())
+
+    def _fit_page_height(self, canvas_height):
+        if canvas_height <= 1:
+            return
+        try:
+            self.log.configure(height=8)
+        except tk.TclError:
+            pass
+        self._page.update_idletasks()
+        left = self._left_pane.winfo_reqheight() if self._left_pane.winfo_exists() else 0
+        right = self._right_pane.winfo_reqheight() if self._right_pane.winfo_exists() else 0
+        if self._layout == "narrow":
+            needed = max(left, 280) + max(right, 360) + 48
+        else:
+            needed = max(left, right, 280) + 28
+        needed = max(needed, self._page.winfo_reqheight(), 1)
+        height = max(needed, canvas_height)
+        self._canvas.itemconfigure(self._page_id, height=height)
+        self._canvas.configure(scrollregion=(0, 0, max(self._canvas.winfo_width(), 1), height))
+        if needed <= canvas_height + 2:
+            if self._scroll.winfo_ismapped():
+                self._scroll.pack_forget()
+        elif not self._scroll.winfo_ismapped():
+            self._scroll.pack(side="right", fill="y")
+
+    def _on_mousewheel(self, event):
+        widget = event.widget
+        try:
+            if str(widget).startswith(str(self)):
+                cls = widget.winfo_class()
+                if cls in ("Listbox", "Text", "Treeview"):
+                    return
+                if self._scroll.winfo_ismapped():
+                    self._canvas.yview_scroll(int(-event.delta / 120), "units")
+        except Exception:
+            return
+
+    def _apply_layout(self, width):
+        if width <= 1:
+            return
+        logical = ui_px(self, width)
+        mode = "wide" if logical >= LAYOUT_WIDE else "narrow"
+        if mode != self._layout:
+            self._layout = mode
+            self._field_cols = 0
+            self._badge_mode = ""
+            self._target_mode = ""
+            self._quote_mode = ""
+            self._left_pane.grid_forget()
+            self._right_pane.grid_forget()
+            if mode == "wide":
+                self._page.columnconfigure(0, weight=2, minsize=280)
+                self._page.columnconfigure(1, weight=3, minsize=360)
+                self._page.rowconfigure(0, weight=1)
+                self._page.rowconfigure(1, weight=0)
+                self._left_pane.grid(row=0, column=0, sticky="nsew", padx=(12, 6), pady=12)
+                self._right_pane.grid(row=0, column=1, sticky="nsew", padx=(6, 12), pady=12)
+            else:
+                self._page.columnconfigure(0, weight=1, minsize=0)
+                self._page.columnconfigure(1, weight=0, minsize=0)
+                self._page.rowconfigure(0, weight=0)
+                self._page.rowconfigure(1, weight=1)
+                self._left_pane.grid(row=0, column=0, sticky="nsew", padx=12, pady=(12, 6))
+                self._right_pane.grid(row=1, column=0, sticky="nsew", padx=12, pady=(6, 12))
+            self._place_header(mode)
+            self._place_status(mode)
+            self._place_actions(mode)
+            self._place_log(mode)
+        if mode == "narrow":
+            width_px = max(self._left_pane.winfo_width() - 28, 240)
+            self._log_host.configure(width=width_px, height=168)
+            self._log_host.pack_propagate(False)
+        left_w = self._pane_width(self._left_pane, logical if mode == "narrow" else int(logical * 0.4))
+        right_w = self._pane_width(self._right_pane, logical if mode == "narrow" else int(logical * 0.55))
+        self._place_fields(logical)
+        self._place_badges("wide" if right_w >= 420 else "narrow")
+        self._place_target("wide" if left_w >= 360 else "narrow")
+        self._place_quote("wide" if right_w >= 280 else "narrow")
+        self._update_wrap(logical)
+        self._fit_page_height(self._canvas.winfo_height())
+
+    def _update_wrap(self, width):
+        scale = dpi_scale(self)
+        fallback = int(max(180, (width - 72) * scale))
+        for label in self._wrap_labels:
+            try:
+                parent_w = label.master.winfo_width()
+                local = parent_w - 24 if parent_w > 40 else fallback
+                label.configure(wraplength=max(180, local))
+            except tk.TclError:
+                pass
+        try:
+            self.lbl_link.configure(wraplength=max(140, int(width * scale / 3)))
+        except tk.TclError:
+            pass
 
     def write_log(self, text):
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -3592,7 +3922,7 @@ class App(tk.Tk):
         form_row(win, "起始关键词", start)
         form_row(win, "结束关键词", end)
         form_row(win, "回复模板", template)
-        tk.Label(win, text="取出两个词中间的文本。模板留空时直接回复中间文本，也可写 {content}。", fg="#667", wraplength=360, justify="left").pack(anchor="w", padx=12)
+        bind_wrap(win, tk.Label(win, text="取出两个词中间的文本。模板留空时直接回复中间文本，也可写 {content}。", fg="#667", wraplength=360, justify="left")).pack(anchor="w", fill="x", padx=12)
 
         def ok():
             rule["start"] = start.get().strip()
@@ -3637,7 +3967,7 @@ class App(tk.Tk):
         form_row(win, "接口地址", base)
         form_row(win, "API Key", key, show="*")
         form_row(win, "模型", model)
-        tk.Label(win, text="多个关键词用 | 分隔。命中后才请求模型，模型回答 NO 则不发送。", fg="#667", wraplength=380, justify="left").pack(anchor="w", padx=12)
+        bind_wrap(win, tk.Label(win, text="多个关键词用 | 分隔。命中后才请求模型，模型回答 NO 则不发送。", fg="#667", wraplength=380, justify="left")).pack(anchor="w", fill="x", padx=12)
 
         def ok():
             rule["keywords"] = keywords.get().strip()
@@ -3652,17 +3982,18 @@ class App(tk.Tk):
     def open_voice(self):
         voice = self.cfg["voice"]
         win = form_window(self, "语音回复设置", "660x820")
+        body = scroll_host(win)
         enabled = tk.BooleanVar(value=bool(voice.get("enabled")))
         mode = tk.StringVar(value=voice.get("mode") or "仅发文字（默认）")
         source = tk.StringVar(value=voice.get("source") or "MiniMax")
-        top = tk.LabelFrame(win, text="回复设置", font=("Microsoft YaHei UI", 9))
+        top = tk.LabelFrame(body, text="回复设置", font=("Microsoft YaHei UI", 9))
         top.pack(fill="x", padx=12, pady=8)
         tk.Checkbutton(top, text="启用语音回复", variable=enabled).pack(side="left", padx=8, pady=6)
         ttk.Combobox(top, textvariable=mode, state="readonly", width=22, values=("仅发文字（默认）", "仅发语音", "文字和语音")).pack(side="right", padx=8)
-        src = tk.LabelFrame(win, text="音色来源", font=("Microsoft YaHei UI", 9))
+        src = tk.LabelFrame(body, text="音色来源", font=("Microsoft YaHei UI", 9))
         src.pack(fill="x", padx=12)
         ttk.Combobox(src, textvariable=source, state="readonly", values=("MiniMax", "晓晓（免费）"), width=40).pack(anchor="w", padx=8, pady=6)
-        box = tk.LabelFrame(win, text="MiniMax 复刻音色    基础参数 / 自然语气 / 背景声 / 声音复刻 / 费用保护", font=("Microsoft YaHei UI", 9))
+        box = tk.LabelFrame(body, text="MiniMax 复刻音色    基础参数 / 自然语气 / 背景声 / 声音复刻 / 费用保护", font=("Microsoft YaHei UI", 9))
         box.pack(fill="both", expand=True, padx=12, pady=8)
         fields = {}
         for label, key, value in (
@@ -3715,7 +4046,7 @@ class App(tk.Tk):
         voice_list_status = tk.StringVar(value="打开后会自动读取；如果为空可以点「刷新列表」")
         tk.Label(voice_list_box, textvariable=voice_list_status, fg="#667", anchor="w").pack(fill="x", padx=4, pady=(0, 4))
 
-        tk.Label(box, text="没填 MiniMax 密钥时用本机「慧慧」马上生成，不再等晓晓联网。发送时程序会暂时把麦克风换成 CABLE Output，录完改回原来的麦克风。哪条发语音由规则决定，例如后缀里「语音」发语音、「扣」发文字。这里选「仅发语音」只表示语音那条不补文字；文字规则仍发文字。选「文字和语音」时，语音规则会语音和文字都发。语言增强、轻微改变语速会传给 MiniMax。", fg="#667", wraplength=580, justify="left").pack(anchor="w", padx=12)
+        bind_wrap(win, tk.Label(box, text="没填 MiniMax 密钥时用本机「慧慧」马上生成，不再等晓晓联网。发送时程序会暂时把麦克风换成 CABLE Output，录完改回原来的麦克风。哪条发语音由规则决定，例如后缀里「语音」发语音、「扣」发文字。这里选「仅发语音」只表示语音那条不补文字；文字规则仍发文字。选「文字和语音」时，语音规则会语音和文字都发。语言增强、轻微改变语速会传给 MiniMax。", fg="#667", wraplength=580, justify="left"), pad=48).pack(anchor="w", fill="x", padx=12)
 
         def use_selected_voice(_event=None):
             selected = voice_tree.selection()
@@ -3813,22 +4144,23 @@ class App(tk.Tk):
 
     def open_advanced(self):
         win = form_window(self, "高级设置", "760x720")
+        body = scroll_host(win)
         flags = {}
-        clone = tk.LabelFrame(win, text="分身", font=("Microsoft YaHei UI", 9))
+        clone = tk.LabelFrame(body, text="分身", font=("Microsoft YaHei UI", 9))
         clone.pack(fill="x", padx=12, pady=(8, 0))
-        tk.Label(
+        bind_wrap(win, tk.Label(
             clone,
             text="两套设置互不影响，包括群、回复规则、回复目标、白名单、黑名单、发送和语音。切换后主界面立刻换成那一套。",
             wraplength=700,
             justify="left",
             fg="#355",
-        ).pack(anchor="w", padx=8, pady=(4, 0))
+        ), pad=48).pack(anchor="w", fill="x", padx=8, pady=(4, 0))
         slot_var = tk.StringVar(value="clone" if self.cfg.get("slot") == "clone" else "main")
         slot_row = tk.Frame(clone)
         slot_row.pack(anchor="w", padx=8, pady=4)
         adv = self.cfg["advanced"]
 
-        general = tk.LabelFrame(win, text="通用", font=("Microsoft YaHei UI", 9))
+        general = tk.LabelFrame(body, text="通用", font=("Microsoft YaHei UI", 9))
         general.pack(fill="x", padx=12, pady=8)
         items = (
             ("handle_self", "也处理自己发的消息"),
@@ -3839,33 +4171,69 @@ class App(tk.Tk):
             ("beep", "发送成功播放提示音"),
             ("segment", "一条消息按换行分段匹配"),
         )
+        checks = []
         for index, (key, label) in enumerate(items):
             var = tk.BooleanVar(value=bool(adv.get(key)))
             flags[key] = var
-            tk.Checkbutton(general, text=label, variable=var).grid(row=index // 2, column=index % 2, sticky="w", padx=10, pady=3)
+            box = tk.Checkbutton(general, text=label, variable=var)
+            checks.append(box)
 
-        data_src = tk.LabelFrame(win, text="消息数据源", font=("Microsoft YaHei UI", 9))
+        def place_checks(event=None):
+            if event is not None and event.widget is not win:
+                return
+            cols = 1 if ui_px(win, win.winfo_width()) < 560 else 2
+            for col in range(2):
+                general.columnconfigure(col, weight=1 if col < cols else 0)
+            for index, box in enumerate(checks):
+                box.grid(row=index // cols, column=index % cols, sticky="w", padx=10, pady=3)
+
+        win.bind("<Configure>", place_checks, add="+")
+        win.after(40, place_checks)
+
+        data_src = tk.LabelFrame(body, text="消息数据源", font=("Microsoft YaHei UI", 9))
         data_src.pack(fill="x", padx=12, pady=6)
         listen_var = tk.StringVar(value=str(adv.get("listen_mode") or "双保险（推荐）"))
         listen_row = tk.Frame(data_src)
-        listen_row.pack(anchor="w", padx=8, pady=(4, 0))
-        tk.Radiobutton(listen_row, text="双保险（推荐）：本机数据库优先，失败回退窗口", variable=listen_var, value="双保险（推荐）").pack(side="left", padx=4)
-        tk.Radiobutton(listen_row, text="仅本机数据库", variable=listen_var, value="仅本机数据库").pack(side="left", padx=4)
-        tk.Radiobutton(listen_row, text="仅窗口读取（旧）", variable=listen_var, value="仅窗口读取").pack(side="left", padx=4)
+        listen_row.pack(fill="x", padx=8, pady=(4, 0))
+        tk.Radiobutton(listen_row, text="双保险（推荐）：本机数据库优先，失败回退窗口", variable=listen_var, value="双保险（推荐）").pack(anchor="w", padx=4)
+        tk.Radiobutton(listen_row, text="仅本机数据库", variable=listen_var, value="仅本机数据库").pack(anchor="w", padx=4)
+        tk.Radiobutton(listen_row, text="仅窗口读取（旧）", variable=listen_var, value="仅窗口读取").pack(anchor="w", padx=4)
         local = self.cfg.get("local_db") or {}
         poll_var = tk.StringVar(value=str(local.get("poll_ms") or 100))
         form_row(data_src, "数据库轮询(毫秒)", poll_var)
-        tk.Label(
+        bind_wrap(win, tk.Label(
             data_src,
             text="账号和数据库目录在「账号与数据源（连接微信数据库）」里选择；连接后开始监控不会重复取密钥。",
             fg="#667", wraplength=700, justify="left",
-        ).pack(anchor="w", padx=10, pady=(0, 4))
+        ), pad=48).pack(anchor="w", fill="x", padx=10, pady=(0, 4))
 
-        tools = tk.Frame(win)
+        tools = tk.Frame(body)
         tools.pack(fill="x", padx=12, pady=4)
-        tk.Button(tools, text="恢复当前规则", command=self.reset_rules, width=16).pack(side="left", padx=4)
-        tk.Button(tools, text="导出配置", command=self.export_config, width=16).pack(side="left", padx=4)
-        tk.Button(tools, text="导入配置", command=self.import_config, width=16).pack(side="left", padx=4)
+        tool_btns = [
+            tk.Button(tools, text="恢复当前规则", command=self.reset_rules, width=16),
+            tk.Button(tools, text="导出配置", command=self.export_config, width=16),
+            tk.Button(tools, text="导入配置", command=self.import_config, width=16),
+        ]
+        tool_mode = {"value": ""}
+
+        def place_tools(event=None):
+            if event is not None and event.widget is not win:
+                return
+            mode = "wide" if ui_px(win, win.winfo_width()) >= 560 else "narrow"
+            if mode == tool_mode["value"]:
+                return
+            tool_mode["value"] = mode
+            for btn in tool_btns:
+                btn.pack_forget()
+            if mode == "wide":
+                for btn in tool_btns:
+                    btn.pack(side="left", padx=4)
+            else:
+                for btn in tool_btns:
+                    btn.pack(fill="x", padx=4, pady=2)
+
+        win.bind("<Configure>", place_tools, add="+")
+        win.after(40, place_tools)
 
         def write_adv():
             target = self.cfg["advanced"]
@@ -3934,7 +4302,7 @@ class App(tk.Tk):
         form_row(win, "会话", chat)
         form_row(win, "发送者", sender)
         form_row(win, "消息", text)
-        tk.Label(win, text="用当前规则走一遍。未连接微信时只在日志里给出将要发送的内容。", fg="#667", wraplength=420, justify="left").pack(anchor="w", padx=12, pady=6)
+        bind_wrap(win, tk.Label(win, text="用当前规则走一遍。未连接微信时只在日志里给出将要发送的内容。", fg="#667", wraplength=420, justify="left")).pack(anchor="w", fill="x", padx=12, pady=6)
 
         def run():
             self.pull_ui()
@@ -3979,7 +4347,7 @@ class App(tk.Tk):
         ai = tk.BooleanVar(value=bool(self.cfg.get("ai_activated")))
         form_row(win, "授权码", code)
         tk.Checkbutton(win, text="激活 AI 智能回复", variable=ai).pack(anchor="w", padx=12, pady=8)
-        tk.Label(win, text="填写授权码后标记为授权正常。清空授权码则变为未授权。", fg="#667", wraplength=360, justify="left").pack(anchor="w", padx=12)
+        bind_wrap(win, tk.Label(win, text="填写授权码后标记为授权正常。清空授权码则变为未授权。", fg="#667", wraplength=360, justify="left")).pack(anchor="w", fill="x", padx=12)
 
         def ok():
             self.cfg["license_ok"] = bool(code.get().strip()) or bool(self.cfg.get("license_ok") and not code.get().strip() and False)
@@ -4044,6 +4412,10 @@ class App(tk.Tk):
             self.write_log("正在操作微信，已拦住一次误关窗口")
             return
         self.stop_monitor()
+        try:
+            self.unbind_all("<MouseWheel>")
+        except Exception:
+            pass
         self.destroy()
 
 
@@ -4054,20 +4426,35 @@ class SuffixDialog(tk.Toplevel):
         super().__init__(app)
         self.rule = rule
         self.title("关键词后缀回复配置")
-        self.geometry("980x420")
-        self.minsize(860, 360)
+        fit_dialog(self, 980, 420)
+        scale = dpi_scale(self)
+        self.minsize(int(520 * scale), int(320 * scale))
+        self.resizable(True, True)
         self.transient(app)
         self.configure(bg="#f7f7f7")
         self.selected = None
-        tk.Label(
+        bind_wrap(self, tk.Label(
             self,
             text="取关键词后面的内容回复，多个关键词用 | 分隔。模板 {content}=取到的内容，如『接单{content}』。",
             bg="#f7f7f7",
             fg="#445",
             anchor="w",
-        ).pack(fill="x", padx=12, pady=(10, 6))
-        table = tk.Frame(self, bg="white", highlightbackground="#d0d0d0", highlightthickness=1)
-        table.pack(fill="both", expand=True, padx=12)
+            justify="left",
+            wraplength=900,
+        )).pack(fill="x", padx=12, pady=(10, 6))
+        host = tk.Frame(self, bg="white")
+        host.pack(fill="both", expand=True, padx=12)
+        canvas = tk.Canvas(host, bg="white", highlightbackground="#d0d0d0", highlightthickness=1)
+        xbar = ttk.Scrollbar(host, orient="horizontal", command=canvas.xview)
+        ybar = ttk.Scrollbar(host, orient="vertical", command=canvas.yview)
+        canvas.configure(xscrollcommand=xbar.set, yscrollcommand=ybar.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        xbar.grid(row=1, column=0, sticky="ew")
+        host.rowconfigure(0, weight=1)
+        host.columnconfigure(0, weight=1)
+        table = tk.Frame(canvas, bg="white")
+        table_id = canvas.create_window((0, 0), window=table, anchor="nw")
         header = tk.Frame(table, bg="#f3f5f8")
         header.pack(fill="x")
         titles = ("", "词（多个用|分）", "仅数字", "仅字母", "只本行", "跳过分隔符", "命中第几个", "回复模板", "启用")
@@ -4075,6 +4462,13 @@ class SuffixDialog(tk.Toplevel):
             tk.Label(header, text=title, bg="#f3f5f8", fg="#333", width=max(width // 8, 2), anchor="center").pack(side="left", padx=1, pady=6)
         self.body = tk.Frame(table, bg="white")
         self.body.pack(fill="both", expand=True)
+
+        def sync_table(_event=None):
+            canvas.configure(scrollregion=canvas.bbox("all") or (0, 0, 0, 0))
+            canvas.itemconfigure(table_id, width=max(canvas.winfo_width(), table.winfo_reqwidth(), 1))
+
+        table.bind("<Configure>", sync_table)
+        canvas.bind("<Configure>", sync_table)
         self.lines = [dict(item) for item in suffix_rows(rule)] or [self._blank()]
         bar = tk.Frame(self, bg="#f7f7f7")
         bar.pack(fill="x", padx=12, pady=10)
@@ -4220,9 +4614,14 @@ class KeywordDialog(tk.Toplevel):
         self.app = app
         self.rule = rule
         self.title("关键词自定义回复配置")
-        self.geometry("860x460")
+        fit_dialog(self, 860, 460)
+        scale = dpi_scale(self)
+        self.minsize(int(480 * scale), int(360 * scale))
+        self.resizable(True, True)
         self.transient(app)
-        tk.Label(self, text="命中关键词后可回复固定内容，或自动提取消息开头/末尾的数字或字母。提取模式下回复内容留空即直接回复提取值，也可用 {content} 组成模板。", wraplength=820, justify="left", fg="#445").pack(anchor="w", padx=12, pady=8)
+        self._hint = tk.Label(self, text="命中关键词后可回复固定内容，或自动提取消息开头/末尾的数字或字母。提取模式下回复内容留空即直接回复提取值，也可用 {content} 组成模板。", wraplength=820, justify="left", fg="#445")
+        self._hint.pack(anchor="w", fill="x", padx=12, pady=8)
+        self.bind("<Configure>", self._on_resize)
         cols = ("keyword", "reply", "mode", "enabled", "extract")
         self.tree = ttk.Treeview(self, columns=cols, show="headings", height=8)
         headers = ("关键词(|分隔)", "回复内容/模板", "模式", "启用", "自动提取")
@@ -4239,15 +4638,18 @@ class KeywordDialog(tk.Toplevel):
         self.mode = tk.StringVar(value="固定回复")
         self.enabled = tk.BooleanVar(value=True)
         self.extract = tk.StringVar(value="不提取")
-        for label, widget in (
-            ("关键词", tk.Entry(form, textvariable=self.keyword, width=18)),
-            ("回复", tk.Entry(form, textvariable=self.reply, width=18)),
-        ):
-            tk.Label(form, text=label).pack(side="left")
-            widget.pack(side="left", padx=4)
-        ttk.Combobox(form, textvariable=self.mode, width=10, state="readonly", values=("固定回复", "提取回复")).pack(side="left", padx=4)
-        tk.Checkbutton(form, text="启用", variable=self.enabled).pack(side="left")
-        ttk.Combobox(form, textvariable=self.extract, width=10, state="readonly", values=("不提取", "提取开头", "提取末尾")).pack(side="left", padx=4)
+        self._form_bits = [
+            tk.Label(form, text="关键词"),
+            tk.Entry(form, textvariable=self.keyword, width=18),
+            tk.Label(form, text="回复"),
+            tk.Entry(form, textvariable=self.reply, width=18),
+            ttk.Combobox(form, textvariable=self.mode, width=10, state="readonly", values=("固定回复", "提取回复")),
+            tk.Checkbutton(form, text="启用", variable=self.enabled),
+            ttk.Combobox(form, textvariable=self.extract, width=10, state="readonly", values=("不提取", "提取开头", "提取末尾")),
+        ]
+        self._form = form
+        self._form_cols = 0
+        self._place_form()
         bar = tk.Frame(self)
         bar.pack(fill="x", padx=12, pady=8)
         tk.Button(bar, text="添加", command=self._add).pack(side="left")
@@ -4257,6 +4659,23 @@ class KeywordDialog(tk.Toplevel):
         tk.Button(bar, text="Cancel", command=self.destroy, width=10).pack(side="right", padx=6)
         self._fill()
         self.grab_set()
+
+    def _place_form(self):
+        cols = 7 if ui_px(self, self.winfo_width()) >= 720 else 4 if ui_px(self, self.winfo_width()) >= 480 else 2
+        if cols == self._form_cols:
+            return
+        self._form_cols = cols
+        for widget in self._form_bits:
+            widget.grid_forget()
+        for col in range(7):
+            self._form.columnconfigure(col, weight=1 if col < cols else 0)
+        for index, widget in enumerate(self._form_bits):
+            widget.grid(row=index // cols, column=index % cols, sticky="ew", padx=4, pady=3)
+
+    def _on_resize(self, event):
+        if event.widget is self:
+            self._hint.configure(wraplength=max(280, event.width - 36))
+            self._place_form()
 
     def _rows(self):
         rows = []
@@ -4298,24 +4717,64 @@ class KeywordDialog(tk.Toplevel):
         self.destroy()
 
 
+def fit_dialog(win, width, height):
+    screen_w = max(win.winfo_screenwidth(), 800)
+    screen_h = max(win.winfo_screenheight(), 600)
+    scale = dpi_scale(win)
+    width = min(int(width * scale), screen_w - 40)
+    height = min(int(height * scale), screen_h - 80)
+    x = max((screen_w - width) // 2, 0)
+    y = max((screen_h - height) // 2, 0)
+    win.geometry(f"{width}x{height}+{x}+{y}")
+
+
+def scroll_host(win):
+    wrap = tk.Frame(win, bg=C["page"])
+    wrap.pack(fill="both", expand=True)
+    canvas = tk.Canvas(wrap, bg=C["page"], highlightthickness=0, bd=0)
+    bar = ttk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+    inner = tk.Frame(canvas, bg=C["page"])
+    inner_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+    canvas.configure(yscrollcommand=bar.set)
+    bar.pack(side="right", fill="y")
+    canvas.pack(side="left", fill="both", expand=True)
+
+    def sync(_event=None):
+        canvas.configure(scrollregion=canvas.bbox("all") or (0, 0, 0, 0))
+        canvas.itemconfigure(inner_id, width=max(canvas.winfo_width(), 1))
+
+    inner.bind("<Configure>", sync)
+    canvas.bind("<Configure>", sync)
+    return inner
+
+
 def form_window(master, title, geometry="460x320"):
     win = tk.Toplevel(master)
     win.title(title)
-    win.geometry(geometry)
+    try:
+        width, height = (int(part) for part in geometry.lower().split("x", 1))
+    except ValueError:
+        width, height = 460, 320
+    fit_dialog(win, width, height)
+    scale = dpi_scale(win)
+    win.minsize(int(min(360, width) * scale), int(min(220, height) * scale))
+    win.resizable(True, True)
     win.transient(master)
+    win.configure(bg=C["page"])
     return win
 
 
 def form_row(parent, label, var, show=None):
-    row = tk.Frame(parent)
+    bg = parent.cget("bg") if "bg" in parent.keys() else C["page"]
+    row = tk.Frame(parent, bg=bg)
     row.pack(fill="x", padx=12, pady=4)
-    tk.Label(row, text=label, width=12, anchor="w").pack(side="left")
+    tk.Label(row, text=label, width=12, anchor="w", bg=bg).pack(side="left")
     tk.Entry(row, textvariable=var, show=show).pack(side="left", fill="x", expand=True)
     return row
 
 
 def ok_cancel(win, ok):
-    bar = tk.Frame(win)
+    bar = tk.Frame(win, bg=C["page"])
     bar.pack(fill="x", padx=12, pady=10)
     tk.Button(bar, text="OK", width=10, command=ok).pack(side="right")
     tk.Button(bar, text="Cancel", width=10, command=win.destroy).pack(side="right", padx=6)
@@ -4329,7 +4788,7 @@ def split_lines(text: str):
 def ask_text(master, title, tip, callback, initial=""):
     win = form_window(master, title, "420x180")
     var = tk.StringVar(value=initial)
-    tk.Label(win, text=tip, wraplength=380, justify="left").pack(anchor="w", padx=12, pady=8)
+    bind_wrap(win, tk.Label(win, text=tip, wraplength=380, justify="left")).pack(anchor="w", fill="x", padx=12, pady=8)
     tk.Entry(win, textvariable=var).pack(fill="x", padx=12)
 
     def ok():
@@ -4341,7 +4800,7 @@ def ask_text(master, title, tip, callback, initial=""):
 
 def edit_lines(master, title, tip, lines, callback):
     win = form_window(master, title, "420x320")
-    tk.Label(win, text=tip, wraplength=380, justify="left").pack(anchor="w", padx=12, pady=8)
+    bind_wrap(win, tk.Label(win, text=tip, wraplength=380, justify="left")).pack(anchor="w", fill="x", padx=12, pady=8)
     text = tk.Text(win, height=10)
     text.pack(fill="both", expand=True, padx=12)
     text.insert("1.0", "\n".join(lines))
@@ -4355,18 +4814,54 @@ def edit_lines(master, title, tip, lines, callback):
 
 def edit_two_lists(master, title, left_title, left_lines, right_title, right_lines, callback, tip=""):
     win = form_window(master, title, "680x420")
+    tip_label = None
     if tip:
-        tk.Label(win, text=tip, wraplength=640, justify="left", bg="#e8f4ff", padx=8, pady=6).pack(fill="x", padx=12, pady=(8, 0))
-    pane = tk.Frame(win)
+        tip_label = bind_wrap(win, tk.Label(win, text=tip, wraplength=640, justify="left", bg="#e8f4ff", padx=8, pady=6))
+        tip_label.pack(fill="x", padx=12, pady=(8, 0))
+    pane = tk.Frame(win, bg=C["page"])
     pane.pack(fill="both", expand=True, padx=12, pady=8)
     left = tk.Text(pane, width=30, height=12)
     right = tk.Text(pane, width=30, height=12)
-    tk.Label(pane, text=left_title).grid(row=0, column=0, sticky="w")
-    tk.Label(pane, text=right_title).grid(row=0, column=1, sticky="w")
-    left.grid(row=1, column=0, padx=(0, 8))
-    right.grid(row=1, column=1)
+    left_label = tk.Label(pane, text=left_title, bg=C["page"])
+    right_label = tk.Label(pane, text=right_title, bg=C["page"])
     left.insert("1.0", "\n".join(left_lines))
     right.insert("1.0", "\n".join(right_lines))
+    layout = {"mode": ""}
+
+    def place_lists(event=None):
+        if event is not None and event.widget is not win:
+            return
+        mode = "wide" if ui_px(win, win.winfo_width()) >= 620 else "narrow"
+        if mode == layout["mode"]:
+            return
+        layout["mode"] = mode
+        for widget in (left_label, right_label, left, right):
+            widget.grid_forget()
+        if mode == "wide":
+            pane.columnconfigure(0, weight=1)
+            pane.columnconfigure(1, weight=1)
+            pane.rowconfigure(0, weight=0)
+            pane.rowconfigure(1, weight=1)
+            pane.rowconfigure(2, weight=0)
+            pane.rowconfigure(3, weight=0)
+            left_label.grid(row=0, column=0, sticky="w")
+            right_label.grid(row=0, column=1, sticky="w")
+            left.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
+            right.grid(row=1, column=1, sticky="nsew")
+        else:
+            pane.columnconfigure(0, weight=1)
+            pane.columnconfigure(1, weight=0)
+            pane.rowconfigure(0, weight=0)
+            pane.rowconfigure(1, weight=1)
+            pane.rowconfigure(2, weight=0)
+            pane.rowconfigure(3, weight=1)
+            left_label.grid(row=0, column=0, sticky="w")
+            left.grid(row=1, column=0, sticky="nsew", pady=(0, 8))
+            right_label.grid(row=2, column=0, sticky="w")
+            right.grid(row=3, column=0, sticky="nsew")
+
+    win.bind("<Configure>", place_lists, add="+")
+    win.after(40, place_lists)
 
     def ok():
         callback(split_lines(left.get("1.0", "end")), split_lines(right.get("1.0", "end")))
@@ -5323,7 +5818,10 @@ class WeChatDBDialog(tk.Toplevel):
         super().__init__(app)
         self.app = app
         self.title("账号与数据源")
-        self.geometry("780x580")
+        fit_dialog(self, 780, 580)
+        scale = dpi_scale(self)
+        self.minsize(int(480 * scale), int(420 * scale))
+        self.resizable(True, True)
         self.transient(app)
         self.configure(bg="#f7f7f7")
         self._closed = False
@@ -5344,16 +5842,13 @@ class WeChatDBDialog(tk.Toplevel):
             fg="#667",
         ).pack(anchor="w", padx=12, pady=(2, 8))
 
-        row = tk.Frame(self)
-        row.pack(fill="x", padx=12, pady=4)
-        tk.Label(row, text="账号", width=12, anchor="w").pack(side="left")
-        self.account_box = ttk.Combobox(row, state="readonly")
-        self.account_box.pack(side="left", fill="x", expand=True)
+        self._account_row = tk.Frame(self)
+        self._account_row.pack(fill="x", padx=12, pady=4)
+        self._account_label = tk.Label(self._account_row, text="账号", width=12, anchor="w")
+        self.account_box = ttk.Combobox(self._account_row, state="readonly")
         self.account_box.bind("<<ComboboxSelected>>", self._on_account_selected)
-        self.btn_scan = tk.Button(row, text="扫描微信", width=10, command=self.scan_wechat)
-        self.btn_scan.pack(side="left", padx=(6, 0))
-        self.btn_delete = tk.Button(row, text="删除记录", width=10, command=self.delete_record)
-        self.btn_delete.pack(side="left", padx=(6, 0))
+        self.btn_scan = tk.Button(self._account_row, text="扫描微信", width=10, command=self.scan_wechat)
+        self.btn_delete = tk.Button(self._account_row, text="删除记录", width=10, command=self.delete_record)
 
         self.root_var = tk.StringVar()
         self.wxid_var = tk.StringVar()
@@ -5363,32 +5858,33 @@ class WeChatDBDialog(tk.Toplevel):
         form_row(self, "wxid", self.wxid_var)
         form_row(self, "session.db", self.session_var)
         form_row(self, "微信号 / 备注", self.alias_var)
-        tk.Label(
+        bind_wrap(self, tk.Label(
             self,
             text="扫描会自动查找本机所有固定磁盘、Windows 用户目录以及常见的 xwechat_files / WeChat Files 目录；"
                  "database_root 可以留空，也可以填写额外的自定义目录。",
             fg="#667", wraplength=740, justify="left",
-        ).pack(anchor="w", padx=12, pady=(2, 0))
+        )).pack(anchor="w", fill="x", padx=12, pady=(2, 0))
 
-        key_row = tk.Frame(self)
-        key_row.pack(fill="x", padx=12, pady=4)
-        tk.Label(key_row, text="db_key", width=12, anchor="w").pack(side="left")
+        self._key_row = tk.Frame(self)
+        self._key_row.pack(fill="x", padx=12, pady=4)
+        self._key_label = tk.Label(self._key_row, text="db_key", width=12, anchor="w")
         self.key_var = tk.StringVar(value="未获取")
-        tk.Entry(key_row, textvariable=self.key_var, state="readonly").pack(side="left", fill="x", expand=True)
-        self.btn_fetch = tk.Button(key_row, text="自动获取 Key", width=13, command=self.fetch_key)
-        self.btn_fetch.pack(side="left", padx=(6, 0))
-        self.btn_cache = tk.Button(key_row, text="使用缓存 Key", width=13, command=self.use_cached_key)
-        self.btn_cache.pack(side="left", padx=(6, 0))
+        self._key_entry = tk.Entry(self._key_row, textvariable=self.key_var, state="readonly")
+        self.btn_fetch = tk.Button(self._key_row, text="自动获取 Key", width=13, command=self.fetch_key)
+        self.btn_cache = tk.Button(self._key_row, text="使用缓存 Key", width=13, command=self.use_cached_key)
+        self._db_row_mode = ""
+        self._place_db_rows()
 
         mode_row = tk.Frame(self)
         mode_row.pack(fill="x", padx=12, pady=4)
         tk.Label(mode_row, text="读库方式", width=12, anchor="w").pack(side="left")
         tk.Label(mode_row, text="自解密（SQLCipher 只读，不依赖 dll）", fg="#555").pack(side="left")
-        tk.Label(
+        bind_wrap(self, tk.Label(
             self,
             text="没有缓存 Key 时，自动获取会从已登录的 Weixin.exe 进程内存读取；需要微信在运行，建议管理员权限。",
             fg="#667", wraplength=720, justify="left",
-        ).pack(anchor="w", padx=12, pady=(8, 0))
+        )).pack(anchor="w", fill="x", padx=12, pady=(8, 0))
+        self.bind("<Configure>", self._on_resize, add="+")
 
         self.status_var = tk.StringVar(value="")
         tk.Label(self, textvariable=self.status_var, fg="#355", anchor="w").pack(fill="x", padx=12, pady=(6, 0))
@@ -5404,6 +5900,44 @@ class WeChatDBDialog(tk.Toplevel):
         self.btn_connect.pack(side="right")
         tk.Button(bar, text="关闭", width=10, command=self._close).pack(side="right", padx=8)
         self.bind("<Escape>", lambda _event: self._close())
+
+    def _place_db_rows(self):
+        mode = "wide" if ui_px(self, max(self.winfo_width(), 1)) >= 640 else "narrow"
+        if mode == self._db_row_mode:
+            return
+        self._db_row_mode = mode
+        for widget in (
+            self._account_label, self.account_box, self.btn_scan, self.btn_delete,
+            self._key_label, self._key_entry, self.btn_fetch, self.btn_cache,
+        ):
+            widget.pack_forget()
+            widget.grid_forget()
+        if mode == "wide":
+            self._account_label.pack(side="left")
+            self.account_box.pack(side="left", fill="x", expand=True)
+            self.btn_scan.pack(side="left", padx=(6, 0))
+            self.btn_delete.pack(side="left", padx=(6, 0))
+            self._key_label.pack(side="left")
+            self._key_entry.pack(side="left", fill="x", expand=True)
+            self.btn_fetch.pack(side="left", padx=(6, 0))
+            self.btn_cache.pack(side="left", padx=(6, 0))
+        else:
+            self._account_row.columnconfigure(0, weight=1)
+            self._account_row.columnconfigure(1, weight=1)
+            self._account_label.grid(row=0, column=0, sticky="w")
+            self.account_box.grid(row=1, column=0, columnspan=2, sticky="ew", pady=4)
+            self.btn_scan.grid(row=2, column=0, sticky="ew", padx=(0, 4))
+            self.btn_delete.grid(row=2, column=1, sticky="ew", padx=(4, 0))
+            self._key_row.columnconfigure(0, weight=1)
+            self._key_row.columnconfigure(1, weight=1)
+            self._key_label.grid(row=0, column=0, sticky="w")
+            self._key_entry.grid(row=1, column=0, columnspan=2, sticky="ew", pady=4)
+            self.btn_fetch.grid(row=2, column=0, sticky="ew", padx=(0, 4))
+            self.btn_cache.grid(row=2, column=1, sticky="ew", padx=(4, 0))
+
+    def _on_resize(self, event):
+        if event.widget is self:
+            self._place_db_rows()
 
     def _close(self):
         if self._busy:

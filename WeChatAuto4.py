@@ -111,7 +111,7 @@ def default_profile():
     return {"reply_all": True, "targets": [], "rules": default_rules()}
 
 
-SLOT_KEYS = ("send", "lists", "voice", "advanced", "draft", "groups", "group_archive", "active_group", "schedules", "grabbed")
+SLOT_KEYS = ("send", "lists", "voice", "advanced", "draft", "groups", "group_archive", "active_group", "grabbed")
 
 
 def default_config():
@@ -165,10 +165,6 @@ def default_config():
             "lock_input": False,
             "listen_mode": "双保险（推荐）",
             "segment": False,
-            "recognize": "只识别文字（默认）",
-            "image_fixed": False,
-            "image_fixed_text": "收到",
-            "ocr_engine": "本地离线（免费不限量）",
             "poll_ms": 300,
             "beep": False,
         },
@@ -176,11 +172,26 @@ def default_config():
         "groups": {},
         "group_archive": {},
         "active_group": "",
-        "schedules": [],
         "grabbed": 0,
         "slot": "main",
     }
     cfg["spare"] = {key: copy.deepcopy(cfg[key]) for key in SLOT_KEYS}
+    return cfg
+
+
+def drop_removed_features(cfg: dict) -> dict:
+    """丢掉已移除功能留下的旧配置字段。"""
+    cfg.pop("schedules", None)
+    spare = cfg.get("spare")
+    if isinstance(spare, dict):
+        spare.pop("schedules", None)
+    for bucket in (cfg, spare if isinstance(spare, dict) else None):
+        if not isinstance(bucket, dict):
+            continue
+        advanced = bucket.get("advanced")
+        if isinstance(advanced, dict):
+            for key in ("recognize", "image_fixed", "image_fixed_text", "ocr_engine"):
+                advanced.pop(key, None)
     return cfg
 
 
@@ -204,8 +215,6 @@ class Incoming:
     sender: str
     text: str
     is_self: bool = False
-    is_image: bool = False
-    ocr_text: str = ""
     wxid: str = ""
     group_remark: str = ""
 
@@ -591,19 +600,8 @@ def decide(msg: Incoming, cfg: dict) -> Decision:
     if "rules" not in profile:
         profile = cfg
     rules = profile["rules"]
-    recognize = advanced.get("recognize") or "只识别文字（默认）"
 
-    if msg.is_image and advanced.get("image_fixed"):
-        return Decision("reply", advanced.get("image_fixed_text") or "收到", "图片固定回复", "图片直接回复固定内容", bool(send.get("quote")))
-
-    if msg.is_image and recognize.startswith("只识别文字"):
-        return Decision("skip", reason="当前只识别文字")
-    if (not msg.is_image) and recognize.startswith("只识别图片"):
-        return Decision("skip", reason="当前只识别图片")
-
-    text = (msg.ocr_text or msg.text or "").strip()
-    if msg.is_image and not text:
-        return Decision("skip", reason="图片识别尚未接入本地引擎")
+    text = (msg.text or "").strip()
     if advanced.get("half_width"):
         text = to_half_width(text)
     if not text:
@@ -1811,10 +1809,6 @@ def run_self_test():
     check("@所有人 缺三扣1", "不是指定回复目标", sender="开心イ点啦", wxid="wxid_other")
     cfg["groups"]["A群"]["reply_all"] = True
     cfg["groups"]["A群"]["targets"] = []
-    check("接单", "当前只识别图片", chat="A群") if False else None
-    cfg["advanced"]["recognize"] = "只识别图片（OCR）"
-    check("接单", "当前只识别图片")
-    cfg["advanced"]["recognize"] = "只识别文字（默认）"
     cfg["advanced"]["half_width"] = True
     check("接单".replace("接", "接"), "1")
     check("１接单"[:0] or to_half_width("接单"), "1") if False else None
@@ -1941,6 +1935,7 @@ class App(tk.Tk):
                 data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
                 base = default_config()
                 self._merge(base, data)
+                drop_removed_features(base)
                 return base
             except (OSError, json.JSONDecodeError):
                 pass
@@ -2134,7 +2129,6 @@ class App(tk.Tk):
         head = tk.Frame(rules, bg=C["card"])
         head.pack(fill="x", padx=10, pady=(8, 2))
         tk.Label(head, text="回复规则", bg=C["card"], fg=C["text"], font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
-        tk.Button(head, text="定时发送", command=self.open_schedule, relief="flat", bg=C["card"], fg=C["on"]).pack(side="right")
         self.var_scope = tk.StringVar()
         tk.Label(rules, textvariable=self.var_scope, bg=C["card"], fg=C["on"], font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=10)
         tk.Label(rules, text="勾选后才会用。同时命中时，计算优先，然后是后缀、区间、关键词、AI。", bg=C["card"], fg=C["muted"], font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=10, pady=(0, 4))
@@ -3471,8 +3465,6 @@ class App(tk.Tk):
                     self._set_data_status(payload)
         except queue.Empty:
             pass
-        if self.monitoring:
-            self._fire_schedules()
         self.after(200, self._poll)
 
     def _resume_monitor(self):
@@ -3503,21 +3495,6 @@ class App(tk.Tk):
             return
         self.write_log("正在用管理员身份重新打开。")
         self.after(400, self.destroy)
-
-    def _fire_schedules(self):
-        now = time.time() * 1000
-        changed = False
-        for item in self.cfg["schedules"]:
-            if item.get("fired"):
-                continue
-            if float(item.get("at") or 0) <= now:
-                item["fired"] = True
-                changed = True
-                self.write_log(f"定时发送触发：{item.get('chat')} / {item.get('content')}")
-                if not self.connected:
-                    self.write_log("未连接微信，定时内容未发出")
-        if changed:
-            self.save_config()
 
     def _sync_float(self):
         show = bool(self.cfg["advanced"].get("float_window")) and self.monitoring
@@ -3949,47 +3926,6 @@ class App(tk.Tk):
 
         ok_cancel(win, ok)
 
-    def open_schedule(self):
-        win = form_window(self, "定时发送（毫秒级精准）", "520x420")
-        chat = tk.StringVar()
-        content = tk.StringVar()
-        when = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-        form_row(win, "会话", chat)
-        form_row(win, "内容", content)
-        form_row(win, "时刻", when)
-        tk.Label(win, text="时刻格式：YYYY-mm-dd HH:MM:SS，可加 .毫秒。监控未开始时不会发送。", fg="#667", wraplength=460, justify="left").pack(anchor="w", padx=12)
-        box = tk.Listbox(win, height=8)
-        box.pack(fill="both", expand=True, padx=12, pady=6)
-
-        def refill():
-            box.delete(0, "end")
-            for item in self.cfg["schedules"]:
-                state = "已触发" if item.get("fired") else "等待"
-                box.insert("end", f"[{state}] {item.get('chat')}  {item.get('when')}  {item.get('content')}")
-
-        def add():
-            raw = when.get().strip()
-            try:
-                if "." in raw:
-                    stamp = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S.%f")
-                else:
-                    stamp = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
-            except ValueError:
-                messagebox.showwarning(APP_NAME, "时刻格式不正确", parent=win)
-                return
-            self.cfg["schedules"].append({
-                "chat": chat.get().strip(),
-                "content": content.get().strip(),
-                "when": raw,
-                "at": stamp.timestamp() * 1000,
-                "fired": False,
-            })
-            refill()
-
-        tk.Button(win, text="添加定时", command=add).pack(anchor="w", padx=12)
-        refill()
-        ok_cancel(win, win.destroy)
-
     def open_test(self):
         win = form_window(self, "发送测试", "460x280")
         chat = tk.StringVar(value=self.cfg.get("active_group") or "测试群")
@@ -4095,6 +4031,7 @@ class App(tk.Tk):
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         base = default_config()
         self._merge(base, data)
+        drop_removed_features(base)
         self.cfg = base
         self._local_db_ctx = None
         self.push_ui()

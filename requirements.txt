@@ -12,9 +12,6 @@ comtypes==1.5.0
 sqlcipher3==0.6.5
 zstandard==0.25.0
 requests==2.34.2
-rapidocr==3.10.0
-opencv-python-headless==5.1.0.95
-onnxruntime==1.32.0
 Pymem==1.14.0
 xmltodict==1.0.4
 pyee==16.1.0

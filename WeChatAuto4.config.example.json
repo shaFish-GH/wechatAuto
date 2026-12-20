@@ -50,10 +50,6 @@
     "lock_input": false,
     "listen_mode": "双保险（推荐）",
     "segment": false,
-    "recognize": "只识别文字（默认）",
-    "image_fixed": false,
-    "image_fixed_text": "收到",
-    "ocr_engine": "本地离线（免费不限量）",
     "poll_ms": 300,
     "beep": false
   },
@@ -65,6 +61,5 @@
   "groups": {},
   "group_archive": {},
   "active_group": "",
-  "schedules": [],
   "grabbed": 0
 }

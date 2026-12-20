@@ -23,8 +23,9 @@ from contextlib import contextmanager
 import numpy as np
 import sounddevice as sd
 
-# 微信语音条最短保持时间；1.5 秒是长期真实发送验证过的稳定值。
-MIN_VOICE_HOLD = 1.5
+# 微信语音条最短保持时间；微信 4.2.0.13 上 1.5 秒可能提示“说话时间太短”，
+# 提高到 2.2 秒，给录音起止和微信最短时长留出余量。
+MIN_VOICE_HOLD = 2.2
 
 try:
     import win32api
@@ -157,7 +158,7 @@ class LiveVoice:
         self.rate = int(sample_rate)
         self.activate = activate
         try:
-            self.min_hold = max(1.0, min(3.0, float(min_hold if min_hold is not None else MIN_VOICE_HOLD)))
+            self.min_hold = max(2.2, min(3.0, float(min_hold if min_hold is not None else MIN_VOICE_HOLD)))
         except (TypeError, ValueError):
             self.min_hold = MIN_VOICE_HOLD
         self.started_at = None
@@ -369,7 +370,7 @@ def send_voice_bar(audio_file, duration=None, cable_device=None, activate=None, 
     :return: 实际录音时长（秒）
     """
     try:
-        hold = max(1.0, min(3.0, float(min_hold if min_hold is not None else MIN_VOICE_HOLD)))
+        hold = max(2.2, min(3.0, float(min_hold if min_hold is not None else MIN_VOICE_HOLD)))
     except (TypeError, ValueError):
         hold = MIN_VOICE_HOLD
     # 1. mp3 → wav

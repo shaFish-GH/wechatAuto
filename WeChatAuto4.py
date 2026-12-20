@@ -153,7 +153,7 @@ def default_config():
             "jitter": False,
             "jitter_range": 0.06,
             "early_record": True,
-            "min_hold_seconds": 1.5,
+            "min_hold_seconds": 2.2,
         },
         "advanced": {
             "handle_self": False,
@@ -1483,7 +1483,7 @@ def stream_minimax_voice(text: str, voice_cfg: dict, activate, out: Path):
     }
     live = LiveVoice(
         32000, activate,
-        min_hold=float((voice_cfg or {}).get("min_hold_seconds") or 1.2),
+        min_hold=float((voice_cfg or {}).get("min_hold_seconds") or 2.2),
     )
     collected = bytearray()
     started = None
@@ -3681,7 +3681,7 @@ class App(tk.Tk):
             text="提前按住录音（抢速度；语音开头可能有短暂静音）",
             variable=early_record,
         ).pack(anchor="w", padx=4, pady=2)
-        hold_seconds = tk.StringVar(value=str(voice.get("min_hold_seconds", 1.2)))
+        hold_seconds = tk.StringVar(value=str(voice.get("min_hold_seconds", 2.2)))
         fields["min_hold_seconds"] = hold_seconds
         form_row(hold_box, "最短按住(秒)", hold_seconds)
 

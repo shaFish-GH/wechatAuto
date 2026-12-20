@@ -56,7 +56,7 @@ python -m pip install -r requirements-dev.txt
 语音设置中的「按住录音」可调整：
 
 - `early_record`：请求发出后提前按住录音，用来隐藏 TTS 首音等待；
-- `min_hold_seconds`：微信语音条最短按住时间，默认 1.5 秒。
+- `min_hold_seconds`：微信语音条最短按住时间，默认 2.2 秒，设置里最低可调到 1.5 秒。
 
 ## 构建 EXE
 
@@ -67,6 +67,16 @@ pyinstaller 微信自动回复4.spec --noconfirm
 ```
 
 输出在 `dist/微信自动回复4/`。`dist/`、`build/`、`voice_cache/`、`wechat_data/` 和真实配置文件都不应提交。
+
+### 单文件 EXE
+
+```powershell
+pyinstaller 微信自动回复4-单文件.spec --noconfirm
+```
+
+输出为 `dist_single/微信自动回复4-单文件.exe`，不需要旁边的 `_internal` 文件夹。
+
+单文件模式每次启动会先把运行库解压到系统临时目录，所以启动会比文件夹版稍慢；配置、`voice_cache`、`wechat_data` 仍然放在 EXE 所在目录旁边，不要放在只读目录或压缩包里运行。别人使用时仍需准备自己的微信账号、数据库密钥、MiniMax Key/音色、VB-Cable 和 ffmpeg。
 
 ## 安全与隐私
 
@@ -81,7 +91,8 @@ pyinstaller 微信自动回复4.spec --noconfirm
 WeChatAuto4.py                 主程序和界面
 wechat_local_db.py             微信本机数据库增量读取
 wechat-voice-bot/voice_sender.py  VB-Cable 录音/发送语音条
-微信自动回复4.spec             PyInstaller 配置
+微信自动回复4.spec             PyInstaller 文件夹版配置
+微信自动回复4-单文件.spec      PyInstaller 单文件配置
 WeChatAuto4-需求文档.md        功能需求
 本机微信数据说明.md            本机数据库/密钥说明
 WeChatAuto4.config.example.json 脱敏配置示例

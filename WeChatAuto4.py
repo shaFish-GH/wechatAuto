@@ -1906,6 +1906,7 @@ class App(tk.Tk):
         self._grab_counts = {}
         self._automating = False
         self._voice_lock = threading.Lock()
+        self._window_ops_lock = threading.RLock()
         self._cable_installing = False
         self.connected = False
         self.float_win = None
@@ -2668,6 +2669,19 @@ class App(tk.Tk):
             return
         self._on_live_message(self.wx, None, message)
 
+    def _prepare_windows_async(self, wx):
+        """后台准备独立聊天窗口，不阻塞数据库监听。"""
+        try:
+            import pythoncom
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+        try:
+            opened = self._ensure_separate_windows(wx) or []
+            self._remember_chats(opened)
+        except Exception as exc:
+            self.events.put(("log", f"独立聊天窗口未就绪，发送时会自动打开会话：{exc}"))
+
     def _listen_local(self, wx):
         """本机数据库优先；返回 True=正常停止，False=需要回退。"""
         run_id = int(getattr(self, "_monitor_run_id", 0))
@@ -2678,11 +2692,6 @@ class App(tk.Tk):
             if any(word in str(text) for word in ("失败", "错误", "不可用", "中断", "回退", "缺少", "未找到")):
                 self.events.put(("log", text))
 
-        try:
-            opened = self._ensure_separate_windows(wx) or []
-            self._remember_chats(opened)
-        except Exception as exc:
-            self.events.put(("log", f"独立聊天窗口未就绪，发送时会自动打开会话：{exc}"))
         ctx = getattr(self, "_local_db_ctx", None)
         if ctx is None:
             self.events.put(("log", "还没有连接微信数据库，请先点「账号与数据源」连接。"))
@@ -2702,6 +2711,10 @@ class App(tk.Tk):
             return False
         self._local_poller = poller
         self.events.put(("log", "数据库监听已启动（只处理开始后的新消息）"))
+        # 数据库监听立即开始，独立窗口在后台准备；窗口打开慢不能挡住抢单。
+        threading.Thread(
+            target=self._prepare_windows_async, args=(wx,), daemon=True
+        ).start()
         if ctx is not None and (cfg.get("voice") or {}).get("enabled"):
             threading.Thread(
                 target=warm_recent_voice_replies,
@@ -3001,11 +3014,12 @@ class App(tk.Tk):
         if hwnds:
             time.sleep(0.2)
         opened = []
-        self._lock_self_window(True)
-        try:
-            opened = self._open_separate_windows(wx, names, hwnds)
-        finally:
-            self._lock_self_window(False)
+        with self._window_ops_lock:
+            self._lock_self_window(True)
+            try:
+                opened = self._open_separate_windows(wx, names, hwnds)
+            finally:
+                self._lock_self_window(False)
         return opened
 
     def _popup_chat_window(self, chat_obj):
@@ -3339,6 +3353,18 @@ class App(tk.Tk):
             time.sleep(0.15)
         return False
 
+    def _verify_voice_later(self, chat, started):
+        """后台确认语音条；不影响发送速度，也不自动补发。"""
+        try:
+            if self._confirm_voice(chat, started):
+                return
+            self.events.put((
+                "log",
+                f"[{chat}] 语音已发出，但本地库暂未确认到语音条（不自动重发）",
+            ))
+        except Exception:
+            pass
+
     def _send_reply(self, wx, chat, cfg, msg, result, quote_id, note):
         voice = _voice_for_send(cfg.get("voice") or {})
         enabled = bool(voice.get("enabled"))
@@ -3350,6 +3376,7 @@ class App(tk.Tk):
         remember_outgoing(result.reply)
         quoted = False
         if want_voice:
+            self._window_ops_lock.acquire()
             try:
                 with self._voice_lock:
                     seen_voice = time.perf_counter()
@@ -3381,14 +3408,14 @@ class App(tk.Tk):
                                 wx, chat, msg.chat, audio,
                                 min_hold=voice.get("min_hold_seconds"),
                             )
-                        if self._local_db_ctx is not None and not self._confirm_voice(msg.chat, send_started):
-                            # 本地库可能比界面晚落盘。只再等一次，绝不自动补发，
-                            # 否则第一条其实已经发出时会出现两个语音条。
-                            if not self._confirm_voice(msg.chat, send_started):
-                                raise RuntimeError(
-                                    "语音发送后本地库仍未出现自己的语音条；"
-                                    "为避免重复发送，没有自动重发，请检查微信里是否已有语音条"
-                                )
+                        if self._local_db_ctx is not None:
+                            # 语音已经按住并松开，就视为发送动作完成。本地库确认
+                            # 放到后台，只记录延迟警告，不阻塞“已发”和下一单。
+                            threading.Thread(
+                                target=self._verify_voice_later,
+                                args=(msg.chat, send_started),
+                                daemon=True,
+                            ).start()
                     finally:
                         self._lock_self_window(False)
                 recorded = time.perf_counter()
@@ -3402,8 +3429,11 @@ class App(tk.Tk):
                 else:
                     notes.append(f"语音失败，改发文字：{detail}")
                     want_text = True
+            finally:
+                self._window_ops_lock.release()
         if want_text:
-            quoted = bool(self._deliver(wx, chat, msg.chat, result.reply, result.quote, quote_id))
+            with self._window_ops_lock:
+                quoted = bool(self._deliver(wx, chat, msg.chat, result.reply, result.quote, quote_id))
             if want_voice:
                 notes.append("已发文字")
         return "，".join(part for part in notes if part), quoted
